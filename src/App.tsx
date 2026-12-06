@@ -1,0 +1,503 @@
+import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  PLATFORM_SPECS,
+  isPlatformId,
+  type ConnectedAccount,
+  type CrossPostRecord,
+  type PlatformId,
+} from './shared/socialLogic';
+import type { WorkspaceStateResponse } from './types/social';
+import { apiRequest } from './utils/api';
+import { AccountConnectModal } from './components/AccountConnectModal';
+import { AccountsHub } from './components/AccountsHub';
+import { HistoryLinksView } from './components/HistoryLinksView';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { OAuthGuideView } from './components/OAuthGuideView';
+import { OfflineBanner } from './components/OfflineBanner';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { Sidebar, type NavSection } from './components/Sidebar';
+import { StudioComposer } from './components/StudioComposer';
+import { useGoogleDrive } from './hooks/useGoogleDrive';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { usePWAInstall } from './hooks/usePWAInstall';
+
+const OFFLINE_CACHE_KEY = 'satukanpost_public_workspace_v1';
+
+const SECTION_META: Record<
+  NavSection,
+  {
+    title: string;
+    mobileTitle: string;
+    primaryActionLabel: string;
+    targetSection: NavSection;
+  }
+> = {
+  studio: {
+    title: 'Studio Posting Multi-Platform',
+    mobileTitle: 'SatukanPost',
+    primaryActionLabel: 'Kelola 6 Akun',
+    targetSection: 'accounts',
+  },
+  accounts: {
+    title: 'Akun Media Sosial Terhubung',
+    mobileTitle: 'Akun Terhubung',
+    primaryActionLabel: 'Buat Postingan',
+    targetSection: 'studio',
+  },
+  history: {
+    title: 'Riwayat & Tautan Konten',
+    mobileTitle: 'Riwayat & Tautan',
+    primaryActionLabel: 'Buat Postingan',
+    targetSection: 'studio',
+  },
+  oauth: {
+    title: 'Sistem, Keamanan & OAuth',
+    mobileTitle: 'Sistem & OAuth',
+    primaryActionLabel: 'Kembali ke Studio',
+    targetSection: 'studio',
+  },
+};
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<NavSection>('studio');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [workspace, setWorkspace] = useState<WorkspaceStateResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [modalPlatform, setModalPlatform] = useState<PlatformId | null>(null);
+  const [connectingAll, setConnectingAll] = useState(false);
+  const [banner, setBanner] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const isOnline = useOnlineStatus();
+  const { isInstalled } = usePWAInstall();
+  const drive = useGoogleDrive();
+
+  const fetchWorkspace = useCallback(async () => {
+    try {
+      const data = await apiRequest<WorkspaceStateResponse>('/api/workspace');
+      setWorkspace(data);
+      setLoadError(null);
+      try {
+        localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(data));
+      } catch {
+        // ignore storage quota issues
+      }
+    } catch (err) {
+      let restored = false;
+      try {
+        const cached = localStorage.getItem(OFFLINE_CACHE_KEY);
+        if (cached) {
+          setWorkspace(JSON.parse(cached) as WorkspaceStateResponse);
+          setLoadError(null);
+          restored = true;
+        }
+      } catch {
+        // ignore parse errors
+      }
+      if (!restored) {
+        setLoadError(
+          err instanceof Error ? err.message : 'Gagal memuat data workspace.'
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchWorkspace();
+  }, [fetchWorkspace]);
+
+  // Handle OAuth same-tab redirect return (used on mobile phones when popups are blocked)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const connectedPlat = params.get('oauth_connected');
+    if (connectedPlat) {
+      const name = isPlatformId(connectedPlat)
+        ? PLATFORM_SPECS[connectedPlat].name
+        : 'Platform';
+      setBanner({
+        type: 'success',
+        message: `Akun ${name} berhasil terhubung melalui OAuth resmi.`,
+      });
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  // Listen for cross-origin OAuth popup completion messages
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      if (
+        origin !== window.location.origin &&
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost')
+      ) {
+        return;
+      }
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        const rawPlat: unknown = event.data.platform;
+        const plat =
+          typeof rawPlat === 'string' && isPlatformId(rawPlat)
+            ? PLATFORM_SPECS[rawPlat].name
+            : 'Platform';
+        setBanner({
+          type: 'success',
+          message: `Akun ${plat} berhasil terhubung melalui OAuth resmi.`,
+        });
+        setModalPlatform(null);
+        void fetchWorkspace();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        setBanner({
+          type: 'error',
+          message: String(
+            event.data.message || 'Otorisasi OAuth dibatalkan atau gagal.'
+          ),
+        });
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [fetchWorkspace]);
+
+  const handleStartOAuth = async (platform: PlatformId) => {
+    const res = await apiRequest<{ configured: boolean; url: string | null }>(
+      `/api/oauth/${platform}/url`
+    );
+    if (!res.configured || !res.url) {
+      throw new Error(
+        `Kredensial OAuth untuk ${PLATFORM_SPECS[platform].name} belum diatur di server.`
+      );
+    }
+    const popup = window.open(
+      res.url,
+      `oauth_${platform}`,
+      'width=620,height=720'
+    );
+    if (!popup) {
+      // Mobile browsers & standalone PWA often block popups: redirect same-tab cleanly
+      window.location.assign(res.url);
+    }
+  };
+
+  const handleSaveSandboxAccount = async (payload: {
+    platform: PlatformId;
+    handle: string;
+    displayName: string;
+    profileUrl: string;
+    isEdit: boolean;
+  }) => {
+    if (payload.isEdit) {
+      await apiRequest<{ account: ConnectedAccount }>(
+        `/api/accounts/${payload.platform}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            handle: payload.handle,
+            displayName: payload.displayName,
+            profileUrl: payload.profileUrl,
+          }),
+        }
+      );
+    } else {
+      await apiRequest<{ account: ConnectedAccount }>(
+        '/api/accounts/connect-sandbox',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            platform: payload.platform,
+            handle: payload.handle,
+            displayName: payload.displayName,
+            profileUrl: payload.profileUrl,
+          }),
+        }
+      );
+    }
+    setBanner({
+      type: 'success',
+      message: `Akun ${PLATFORM_SPECS[payload.platform].name} (${payload.handle}) berhasil ditautkan.`,
+    });
+    await fetchWorkspace();
+  };
+
+  const handleConnectAllSandbox = async () => {
+    setConnectingAll(true);
+    setBanner(null);
+    try {
+      await apiRequest('/api/accounts/connect-all-sandbox', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setBanner({
+        type: 'success',
+        message:
+          'Keenam akun (YouTube, Instagram, TikTok, Threads, X, dan Facebook) terhubung dan siap untuk sekali posting.',
+      });
+      await fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghubungkan seluruh akun.',
+      });
+    } finally {
+      setConnectingAll(false);
+    }
+  };
+
+  const handleToggleAutoSelect = async (
+    platform: PlatformId,
+    nextValue: boolean
+  ) => {
+    await apiRequest(`/api/accounts/${platform}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ autoSelectByDefault: nextValue }),
+    });
+    await fetchWorkspace();
+  };
+
+  const handleDisconnect = async (platform: PlatformId) => {
+    await apiRequest(`/api/accounts/${platform}`, { method: 'DELETE' });
+    setBanner({
+      type: 'success',
+      message: `Koneksi ${PLATFORM_SPECS[platform].name} diputuskan.`,
+    });
+    await fetchWorkspace();
+  };
+
+  const handlePostPublished = (_post: CrossPostRecord) => {
+    void fetchWorkspace();
+  };
+
+  const handleSyncMissing = async (postId: string) => {
+    await apiRequest(`/api/posts/${postId}/sync-missing`, { method: 'POST' });
+    setBanner({
+      type: 'success',
+      message: 'Postingan berhasil ditautkan ke akun platform tersisa.',
+    });
+    await fetchWorkspace();
+  };
+
+  const handlePublishNow = async (postId: string) => {
+    await apiRequest(`/api/posts/${postId}/publish-now`, { method: 'POST' });
+    setBanner({
+      type: 'success',
+      message: 'Postingan terjadwal berhasil diterbitkan sekarang ke seluruh akun target.',
+    });
+    await fetchWorkspace();
+  };
+
+  const handleRetryPlatform = async (postId: string, platform: PlatformId) => {
+    await apiRequest(`/api/posts/${postId}/retry/${platform}`, {
+      method: 'POST',
+    });
+    await fetchWorkspace();
+  };
+
+  const handleDeletePost = async (postId: string) => {
+    await apiRequest(`/api/posts/${postId}`, { method: 'DELETE' });
+    await fetchWorkspace();
+  };
+
+  const accounts = workspace?.accounts ?? [];
+  const posts = workspace?.posts ?? [];
+  const metrics = workspace?.metrics ?? {
+    connectedCount: 0,
+    totalPlatforms: 6,
+    totalPosts: 0,
+    totalLinkedDeliveries: 0,
+    successfulDeliveries: 0,
+    scheduledPosts: 0,
+  };
+
+  const modalExistingAccount =
+    modalPlatform
+      ? accounts.find((a) => a.platform === modalPlatform) ?? null
+      : null;
+  const modalOAuthStatus =
+    modalPlatform && workspace
+      ? workspace.platformsConfigStatus[modalPlatform]
+      : null;
+
+  const currentMeta = SECTION_META[activeSection];
+
+  return (
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900 flex">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        metrics={metrics}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <OfflineBanner />
+
+        <header className="h-12 lg:h-16 pt-safe bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/icon.svg"
+              alt=""
+              className="w-7 h-7 rounded-md shrink-0 lg:hidden"
+            />
+            <h1 className="font-display text-base lg:text-lg font-bold text-slate-900 truncate lg:hidden">
+              {currentMeta.mobileTitle}
+            </h1>
+            <h1 className="hidden lg:block font-display text-lg font-bold text-slate-900 truncate">
+              {currentMeta.title}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="lg:hidden">
+              {!isInstalled ? (
+                <PWAInstallButton variant="header" />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveSection(currentMeta.targetSection)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {currentMeta.primaryActionLabel}
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveSection(currentMeta.targetSection)}
+              className="hidden lg:inline-flex px-4 py-2 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              {currentMeta.primaryActionLabel}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-3.5 sm:p-6 pb-20 lg:pb-8 max-w-[1200px] w-full mx-auto space-y-5 sm:space-y-6">
+          {banner && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 text-xs font-medium ${
+                banner.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {banner.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span className="break-words">{banner.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBanner(null)}
+                className="underline whitespace-nowrap shrink-0 min-h-[32px] px-1"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+              <div className="h-64 sm:h-80 rounded-xl bg-white border border-slate-200 animate-pulse" />
+              <div className="h-64 sm:h-80 rounded-xl bg-white border border-slate-200 animate-pulse" />
+            </div>
+          ) : loadError ? (
+            <div
+              role="alert"
+              className="p-6 rounded-xl bg-white border border-red-200 text-center space-y-3"
+            >
+              <p className="text-sm font-semibold text-red-700">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  void fetchWorkspace();
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+              >
+                Muat Ulang
+              </button>
+            </div>
+          ) : (
+            <>
+              {activeSection === 'studio' && (
+                <StudioComposer
+                  accounts={accounts}
+                  isOnline={isOnline}
+                  drive={drive}
+                  onOpenConnectModal={(plat) => setModalPlatform(plat)}
+                  onConnectAllSandbox={handleConnectAllSandbox}
+                  onPostPublished={handlePostPublished}
+                  connectingAll={connectingAll}
+                />
+              )}
+
+              {activeSection === 'accounts' && workspace && (
+                <AccountsHub
+                  accounts={accounts}
+                  oauthStatuses={workspace.platformsConfigStatus}
+                  drive={drive}
+                  onOpenConnectModal={(plat) => setModalPlatform(plat)}
+                  onConnectAllSandbox={handleConnectAllSandbox}
+                  onToggleAutoSelect={handleToggleAutoSelect}
+                  onDisconnect={handleDisconnect}
+                  connectingAll={connectingAll}
+                />
+              )}
+
+              {activeSection === 'history' && (
+                <HistoryLinksView
+                  posts={posts}
+                  accounts={accounts}
+                  onGoToStudio={() => setActiveSection('studio')}
+                  onSyncMissing={handleSyncMissing}
+                  onPublishNow={handlePublishNow}
+                  onRetryPlatform={handleRetryPlatform}
+                  onDeletePost={handleDeletePost}
+                />
+              )}
+
+              {activeSection === 'oauth' && workspace && (
+                <OAuthGuideView
+                  appUrl={workspace.appUrl}
+                  accounts={accounts}
+                  oauthStatuses={workspace.platformsConfigStatus}
+                  isOnline={isOnline}
+                  drive={drive}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      <MobileBottomNav
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        metrics={metrics}
+      />
+
+      <AccountConnectModal
+        platform={modalPlatform}
+        existingAccount={modalExistingAccount}
+        oauthStatus={modalOAuthStatus}
+        onClose={() => setModalPlatform(null)}
+        onStartOAuth={handleStartOAuth}
+        onSaveSandbox={handleSaveSandboxAccount}
+      />
+    </div>
+  );
+}

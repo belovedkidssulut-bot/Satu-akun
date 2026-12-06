@@ -1,0 +1,6 @@
+{
+  "name": "SatukanPost",
+  "description": "Studio publikasi multi-platform untuk menghubungkan YouTube, Instagram, TikTok, Threads, X, dan Facebook dalam satu kali posting terintegrasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

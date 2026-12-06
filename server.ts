@@ -1,0 +1,998 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  MAX_MEDIA_BYTES,
+  PLATFORM_ORDER,
+  PLATFORM_SPECS,
+  buildProfileUrl,
+  composePlatformPayload,
+  computeWorkspaceMetrics,
+  isPlatformId,
+  normalizeHandle,
+  normalizeHashtags,
+  sanitizeExternalUrl,
+  sanitizeMediaOrExternalUrl,
+  validateMediaUpload,
+  validatePostForPlatforms,
+  type ContentFormat,
+  type CrossPostRecord,
+  type DriveMediaLink,
+  type MasterPostInput,
+  type PlatformId,
+  type PlatformPostLink,
+  type PostStatus,
+} from './src/shared/socialLogic.ts';
+import {
+  consumeOAuthState,
+  deletePostById,
+  getChunksDir,
+  getPostById,
+  getStoredAccount,
+  getUploadsDir,
+  listPosts,
+  listPublicAccounts,
+  removeStoredAccount,
+  savePost,
+  toPublicAccount,
+  updatePublicAccountSettings,
+  upsertStoredAccount,
+} from './src/server/store.ts';
+import {
+  DriveServiceError,
+  importMediaFromDrive,
+  isValidDriveFileId,
+  uploadLocalMediaToDrive,
+} from './src/server/driveService.ts';
+import {
+  buildPlatformAuthorizationUrl,
+  createSandboxAccountRecord,
+  dispatchToPlatformAccount,
+  exchangePlatformOAuthCode,
+  getAllPlatformOAuthStatuses,
+  getAppBaseUrl,
+} from './src/server/oauthAdapters.ts';
+
+const PORT = 3000;
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): void {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const customHeader = req.get('X-Requested-With');
+  const origin = req.get('Origin');
+  const host = req.get('X-Forwarded-Host') || req.get('Host');
+
+  if (customHeader === 'SatukanPost') {
+    next();
+    return;
+  }
+
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host) {
+        next();
+        return;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  res.status(403).json({ error: 'Permintaan lintas situs ditolak.' });
+}
+
+function deriveOverallPostStatus(
+  links: PlatformPostLink[],
+  scheduledFor: string | null
+): PostStatus {
+  if (scheduledFor && links.every((l) => l.status === 'scheduled')) {
+    return 'scheduled';
+  }
+  const okCount = links.filter((l) => l.status === 'published' || l.status === 'scheduled').length;
+  if (okCount === 0) return 'failed';
+  if (okCount < links.length) return 'partial';
+  return 'published';
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  const httpServer = http.createServer(app);
+  app.set('trust proxy', true);
+  app.use('/api', verifyMutationOrigin);
+
+  interface PendingChunkUpload {
+    id: string;
+    ext: string;
+    mediaType: 'image' | 'video';
+    mimeType: string;
+    expectedTotal: number;
+    bytesReceived: number;
+    tempPath: string;
+    createdAt: number;
+  }
+
+  const chunkSessions = new Map<string, PendingChunkUpload>();
+  const CHUNK_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+  const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks for up to 1 GB uploads
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function extractBearerToken(req: Request): string | null {
+    const authHeader = req.get('Authorization') || '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = match?.[1]?.trim() || '';
+    return token.length >= 16 ? token : null;
+  }
+
+  app.post(
+    '/api/media/upload-raw',
+    express.raw({
+      type: ['image/*', 'video/*', 'application/octet-stream'],
+      limit: '52mb',
+    }),
+    (req, res) => {
+      const mimeHeader =
+        req.get('X-Media-Mime') || req.get('Content-Type') || '';
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const check = validateMediaUpload(mimeHeader, buffer.byteLength);
+      if (!check.valid) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+
+      const safeFilename = `${crypto.randomUUID()}${check.ext}`;
+      const uploadsDir = getUploadsDir();
+      const targetPath = path.resolve(uploadsDir, safeFilename);
+      if (!targetPath.startsWith(uploadsDir + path.sep)) {
+        res.status(400).json({ error: 'Nama berkas tidak valid.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buffer);
+      res.json({
+        mediaUrl: `/api/media/${safeFilename}`,
+        mediaType: check.mediaType,
+        byteSize: buffer.byteLength,
+      });
+    }
+  );
+
+  app.post(
+    '/api/media/upload-chunk/:uploadId',
+    express.raw({
+      type: ['application/octet-stream', 'image/*', 'video/*'],
+      limit: '16mb',
+    }),
+    async (req, res) => {
+      const uploadId = req.params.uploadId;
+      if (!UUID_RE.test(uploadId)) {
+        res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
+        return;
+      }
+      const session = chunkSessions.get(uploadId);
+      if (!session) {
+        res.status(404).json({ error: 'Sesi unggahan tidak ditemukan atau sudah berakhir.' });
+        return;
+      }
+
+      const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunk.byteLength <= 0) {
+        res.status(400).json({ error: 'Potongan berkas kosong.' });
+        return;
+      }
+
+      if (
+        session.bytesReceived + chunk.byteLength > session.expectedTotal ||
+        session.bytesReceived + chunk.byteLength > MAX_MEDIA_BYTES
+      ) {
+        res.status(400).json({ error: 'Ukuran berkas melebihi batas maksimal 1 GB.' });
+        return;
+      }
+
+      try {
+        await fs.promises.appendFile(session.tempPath, chunk);
+        session.bytesReceived += chunk.byteLength;
+        res.json({
+          uploadId: session.id,
+          bytesReceived: session.bytesReceived,
+          totalBytes: session.expectedTotal,
+        });
+      } catch {
+        res.status(500).json({ error: 'Gagal menyimpan potongan berkas.' });
+      }
+    }
+  );
+
+  app.use(express.json({ limit: '22mb' }));
+
+  app.post('/api/media/upload-init', (req, res) => {
+    const now = Date.now();
+    for (const [id, sess] of chunkSessions.entries()) {
+      if (now - sess.createdAt > CHUNK_SESSION_TTL_MS) {
+        chunkSessions.delete(id);
+        fs.promises.unlink(sess.tempPath).catch(() => {});
+      }
+    }
+
+    const body = (req.body || {}) as {
+      mimeType?: string;
+      totalBytes?: number;
+    };
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    const totalBytes = typeof body.totalBytes === 'number' ? body.totalBytes : 0;
+
+    const check = validateMediaUpload(mimeType, totalBytes);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const uploadId = crypto.randomUUID();
+    const chunksDir = getChunksDir();
+    const tempPath = path.resolve(chunksDir, `${uploadId}.part`);
+    if (!tempPath.startsWith(chunksDir + path.sep)) {
+      res.status(400).json({ error: 'Lokasi unggahan sementara tidak valid.' });
+      return;
+    }
+
+    fs.writeFileSync(tempPath, Buffer.alloc(0));
+    chunkSessions.set(uploadId, {
+      id: uploadId,
+      ext: check.ext,
+      mediaType: check.mediaType,
+      mimeType,
+      expectedTotal: totalBytes,
+      bytesReceived: 0,
+      tempPath,
+      createdAt: now,
+    });
+
+    res.json({
+      uploadId,
+      chunkSize: UPLOAD_CHUNK_BYTES,
+      maxBytes: MAX_MEDIA_BYTES,
+    });
+  });
+
+  app.post('/api/media/upload-complete/:uploadId', async (req, res) => {
+    const uploadId = req.params.uploadId;
+    if (!UUID_RE.test(uploadId)) {
+      res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
+      return;
+    }
+    const session = chunkSessions.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Sesi unggahan tidak ditemukan.' });
+      return;
+    }
+
+    chunkSessions.delete(uploadId);
+
+    try {
+      const stat = await fs.promises.stat(session.tempPath);
+      if (
+        stat.size !== session.expectedTotal ||
+        session.bytesReceived !== session.expectedTotal ||
+        stat.size > MAX_MEDIA_BYTES
+      ) {
+        await fs.promises.unlink(session.tempPath).catch(() => {});
+        res.status(400).json({
+          error: 'Ukuran akhir berkas tidak sesuai atau melebihi batas 1 GB.',
+        });
+        return;
+      }
+
+      const safeFilename = `${crypto.randomUUID()}${session.ext}`;
+      const uploadsDir = getUploadsDir();
+      const targetPath = path.resolve(uploadsDir, safeFilename);
+      if (!targetPath.startsWith(uploadsDir + path.sep)) {
+        await fs.promises.unlink(session.tempPath).catch(() => {});
+        res.status(400).json({ error: 'Nama berkas tidak valid.' });
+        return;
+      }
+
+      await fs.promises.rename(session.tempPath, targetPath);
+      res.json({
+        mediaUrl: `/api/media/${safeFilename}`,
+        mediaType: session.mediaType,
+        byteSize: stat.size,
+      });
+    } catch {
+      await fs.promises.unlink(session.tempPath).catch(() => {});
+      res.status(500).json({ error: 'Gagal menyelesaikan perakitan berkas media.' });
+    }
+  });
+
+  app.delete('/api/media/upload-abort/:uploadId', async (req, res) => {
+    const uploadId = req.params.uploadId;
+    if (!UUID_RE.test(uploadId)) {
+      res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
+      return;
+    }
+    const session = chunkSessions.get(uploadId);
+    if (session) {
+      chunkSessions.delete(uploadId);
+      await fs.promises.unlink(session.tempPath).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/drive/import', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token Google Drive tidak ditemukan. Silakan masuk dengan Google.' });
+      return;
+    }
+    const body = (req.body || {}) as { fileId?: string };
+    const fileId = typeof body.fileId === 'string' ? body.fileId : '';
+    try {
+      const imported = await importMediaFromDrive(token, fileId);
+      res.json(imported);
+    } catch (err) {
+      if (err instanceof DriveServiceError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Gagal mengimpor media dari Google Drive.' });
+    }
+  });
+
+  app.post('/api/drive/upload-local', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Token Google Drive tidak ditemukan. Silakan masuk dengan Google.' });
+      return;
+    }
+    const body = (req.body || {}) as { mediaUrl?: string; fileName?: string };
+    const mediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl : '';
+    const fileName = typeof body.fileName === 'string' ? body.fileName : undefined;
+    try {
+      const driveMedia = await uploadLocalMediaToDrive(token, mediaUrl, fileName);
+      res.json({ driveMedia });
+    } catch (err) {
+      if (err instanceof DriveServiceError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Gagal menyimpan media ke Google Drive.' });
+    }
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/workspace', (_req, res) => {
+    const accounts = listPublicAccounts();
+    const posts = listPosts();
+    res.json({
+      appUrl: getAppBaseUrl(),
+      platformsConfigStatus: getAllPlatformOAuthStatuses(),
+      accounts,
+      posts,
+      metrics: computeWorkspaceMetrics(accounts, posts),
+    });
+  });
+
+  app.get('/api/oauth/:platform/url', (req, res) => {
+    const rawPlatform = req.params.platform;
+    if (!isPlatformId(rawPlatform)) {
+      res.status(400).json({ error: 'Platform tidak dikenal.' });
+      return;
+    }
+    const authPayload = buildPlatformAuthorizationUrl(rawPlatform);
+    res.json(authPayload);
+  });
+
+  const handleOAuthCallback = async (req: Request, res: Response) => {
+    const rawPlatform = req.params.platform;
+    if (!isPlatformId(rawPlatform)) {
+      res.status(400).send('<p>Platform tidak valid.</p>');
+      return;
+    }
+
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+    if (errorParam || !code || !state) {
+      const safeMsg = escapeHtml(errorParam || 'Otorisasi dibatalkan atau kode tidak ditemukan.');
+      res.status(400).send(`<!doctype html>
+<html>
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a">
+    <p>Gagal menghubungkan akun: ${safeMsg}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(errorParam || 'Otorisasi dibatalkan.')} }, '*');
+      }
+    </script>
+  </body>
+</html>`);
+      return;
+    }
+
+    const pendingState = consumeOAuthState(state, rawPlatform);
+    if (!pendingState) {
+      res.status(400).send('<p>Sesi OAuth kadaluarsa atau tidak cocok. Silakan coba lagi.</p>');
+      return;
+    }
+
+    try {
+      const storedRecord = await exchangePlatformOAuthCode(
+        rawPlatform,
+        code,
+        pendingState.codeVerifier
+      );
+      const publicAccount = upsertStoredAccount(storedRecord);
+      res.send(`<!doctype html>
+<html>
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a">
+    <p>Akun ${escapeHtml(PLATFORM_SPECS[rawPlatform].name)} (${escapeHtml(publicAccount.handle)}) berhasil terhubung. Jendela ini akan tertutup otomatis.</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', platform: '${rawPlatform}', account: ${JSON.stringify(publicAccount)} }, '*');
+        window.close();
+      } else {
+        window.location.href = '/?oauth_connected=' + encodeURIComponent('${rawPlatform}');
+      }
+    </script>
+  </body>
+</html>`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Pertukaran token OAuth gagal.';
+      res.status(500).send(`<!doctype html>
+<html>
+  <body style="font-family:sans-serif;padding:24px;color:#b91c1c">
+    <p>Koneksi gagal: ${escapeHtml(message)}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(message)} }, '*');
+      }
+    </script>
+  </body>
+</html>`);
+    }
+  };
+
+  app.get(['/auth/callback/:platform', '/auth/callback/:platform/'], handleOAuthCallback);
+
+  app.post('/api/accounts/connect-sandbox', (req, res) => {
+    const body = req.body as {
+      platform?: string;
+      handle?: string;
+      displayName?: string;
+      profileUrl?: string;
+    };
+
+    if (!body.platform || !isPlatformId(body.platform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+
+    const handleInput = typeof body.handle === 'string' ? body.handle.trim() : '';
+    const displayNameInput =
+      typeof body.displayName === 'string' ? body.displayName.trim() : '';
+
+    if (!handleInput || !displayNameInput) {
+      res.status(400).json({
+        error: 'Nama tampilan dan username/handle akun wajib diisi.',
+      });
+      return;
+    }
+
+    const normalizedHandle = normalizeHandle(body.platform, handleInput);
+    let safeProfileUrl = buildProfileUrl(body.platform, normalizedHandle);
+    if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
+      const sanitized = sanitizeExternalUrl(body.profileUrl);
+      if (!sanitized) {
+        res.status(400).json({
+          error: 'URL profil harus menggunakan skema http:// atau https:// publik yang valid.',
+        });
+        return;
+      }
+      safeProfileUrl = sanitized;
+    }
+
+    const record = createSandboxAccountRecord(
+      body.platform,
+      normalizedHandle,
+      displayNameInput,
+      safeProfileUrl
+    );
+    const saved = upsertStoredAccount(record);
+    res.json({ account: saved });
+  });
+
+  app.post('/api/accounts/connect-all-sandbox', (req, res) => {
+    const body = (req.body || {}) as { brandHandle?: string; brandName?: string };
+    const brandHandle =
+      typeof body.brandHandle === 'string' && body.brandHandle.trim()
+        ? body.brandHandle.trim()
+        : '';
+    const brandName =
+      typeof body.brandName === 'string' && body.brandName.trim()
+        ? body.brandName.trim()
+        : '';
+
+    const connected = PLATFORM_ORDER.map((platform) => {
+      const existing = getStoredAccount(platform);
+      if (existing) {
+        return toPublicAccount(existing);
+      }
+      const record = createSandboxAccountRecord(
+        platform,
+        brandHandle || PLATFORM_SPECS[platform].defaultSandboxHandle,
+        brandName || PLATFORM_SPECS[platform].defaultSandboxName
+      );
+      return upsertStoredAccount(record);
+    });
+
+    res.json({ accounts: connected });
+  });
+
+  app.patch('/api/accounts/:platform', (req, res) => {
+    const rawPlatform = req.params.platform;
+    if (!isPlatformId(rawPlatform)) {
+      res.status(400).json({ error: 'Platform tidak dikenal.' });
+      return;
+    }
+
+    const body = req.body as {
+      handle?: string;
+      displayName?: string;
+      profileUrl?: string;
+      autoSelectByDefault?: boolean;
+    };
+
+    let nextProfileUrl: string | undefined;
+    if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
+      const sanitized = sanitizeExternalUrl(body.profileUrl);
+      if (!sanitized) {
+        res.status(400).json({ error: 'URL profil tidak valid.' });
+        return;
+      }
+      nextProfileUrl = sanitized;
+    }
+
+    const nextHandle =
+      typeof body.handle === 'string' && body.handle.trim()
+        ? normalizeHandle(rawPlatform, body.handle)
+        : undefined;
+
+    const updated = updatePublicAccountSettings(rawPlatform, {
+      handle: nextHandle,
+      displayName:
+        typeof body.displayName === 'string' && body.displayName.trim()
+          ? body.displayName.trim()
+          : undefined,
+      profileUrl: nextProfileUrl,
+      autoSelectByDefault: body.autoSelectByDefault,
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'Akun platform belum terhubung.' });
+      return;
+    }
+    res.json({ account: updated });
+  });
+
+  app.delete('/api/accounts/:platform', (req, res) => {
+    const rawPlatform = req.params.platform;
+    if (!isPlatformId(rawPlatform)) {
+      res.status(400).json({ error: 'Platform tidak dikenal.' });
+      return;
+    }
+    const removed = removeStoredAccount(rawPlatform);
+    if (!removed) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+    res.json({ ok: true, platform: rawPlatform });
+  });
+
+  app.post('/api/media/upload', (req, res) => {
+    const body = req.body as { dataUrl?: string; fileName?: string };
+    if (typeof body.dataUrl !== 'string') {
+      res.status(400).json({ error: 'Data media tidak valid.' });
+      return;
+    }
+
+    const match = body.dataUrl.match(
+      /^data:([^;]+);base64,([A-Za-z0-9+/=]+)$/
+    );
+    if (!match) {
+      res.status(400).json({
+        error: 'Format data media tidak valid.',
+      });
+      return;
+    }
+
+    const mimeType = match[1];
+    const base64Data = match[2];
+    const buffer = Buffer.from(base64Data, 'base64');
+    const check = validateMediaUpload(mimeType, buffer.byteLength);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const safeFilename = `${crypto.randomUUID()}${check.ext}`;
+    const uploadsDir = getUploadsDir();
+    const targetPath = path.resolve(uploadsDir, safeFilename);
+    if (!targetPath.startsWith(uploadsDir + path.sep)) {
+      res.status(400).json({ error: 'Nama berkas tidak valid.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, buffer);
+    res.json({
+      mediaUrl: `/api/media/${safeFilename}`,
+      mediaType: check.mediaType,
+      byteSize: buffer.byteLength,
+    });
+  });
+
+  app.get('/api/media/:filename', (req, res) => {
+    const filename = req.params.filename;
+    if (!/^[0-9a-f-]+\.(png|jpg|webp|gif|mp4|webm|mov)$/i.test(filename)) {
+      res.status(400).json({ error: 'Berkas media tidak valid.' });
+      return;
+    }
+    const uploadsDir = getUploadsDir();
+    const resolved = path.resolve(uploadsDir, filename);
+    if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Media tidak ditemukan.' });
+      return;
+    }
+    res.sendFile(resolved);
+  });
+
+  app.post('/api/posts/publish', async (req, res) => {
+    const body = req.body as {
+      title?: string;
+      caption?: string;
+      hashtags?: string;
+      linkUrl?: string;
+      mediaUrl?: string;
+      mediaType?: 'none' | 'image' | 'video';
+      driveMedia?: {
+        fileId?: string;
+        fileName?: string;
+        webViewLink?: string;
+        sizeBytes?: number;
+      } | null;
+      format?: ContentFormat;
+      scheduledFor?: string | null;
+      selectedPlatforms?: string[];
+      platformOverrides?: Partial<Record<PlatformId, string>>;
+    };
+
+    const selectedPlatforms = Array.isArray(body.selectedPlatforms)
+      ? body.selectedPlatforms.filter(isPlatformId)
+      : [];
+
+    const safeLinkUrl =
+      typeof body.linkUrl === 'string' && body.linkUrl.trim()
+        ? sanitizeExternalUrl(body.linkUrl)
+        : '';
+
+    if (typeof body.linkUrl === 'string' && body.linkUrl.trim() && !safeLinkUrl) {
+      res.status(400).json({
+        error: 'URL tautan eksternal harus berupa http:// atau https:// publik yang valid.',
+      });
+      return;
+    }
+
+    const safeMediaUrl =
+      typeof body.mediaUrl === 'string' && body.mediaUrl.trim()
+        ? sanitizeMediaOrExternalUrl(body.mediaUrl)
+        : '';
+
+    if (typeof body.mediaUrl === 'string' && body.mediaUrl.trim() && !safeMediaUrl) {
+      res.status(400).json({ error: 'URL media tidak valid.' });
+      return;
+    }
+
+    let safeDriveMedia: DriveMediaLink | null = null;
+    if (body.driveMedia && typeof body.driveMedia.fileId === 'string') {
+      const cleanId = body.driveMedia.fileId.trim();
+      const safeView = sanitizeExternalUrl(body.driveMedia.webViewLink || '');
+      if (isValidDriveFileId(cleanId) && safeView) {
+        safeDriveMedia = {
+          fileId: cleanId,
+          fileName:
+            typeof body.driveMedia.fileName === 'string' && body.driveMedia.fileName.trim()
+              ? body.driveMedia.fileName.trim().slice(0, 140)
+              : 'Media Google Drive',
+          webViewLink: safeView,
+          sizeBytes:
+            typeof body.driveMedia.sizeBytes === 'number' && body.driveMedia.sizeBytes > 0
+              ? body.driveMedia.sizeBytes
+              : undefined,
+        };
+      }
+    }
+
+    const input: MasterPostInput = {
+      title: typeof body.title === 'string' ? body.title.trim() : '',
+      caption: typeof body.caption === 'string' ? body.caption.trim() : '',
+      hashtags: typeof body.hashtags === 'string' ? normalizeHashtags(body.hashtags) : '',
+      linkUrl: safeLinkUrl ?? '',
+      mediaUrl: safeMediaUrl ?? '',
+      mediaType:
+        body.mediaType === 'image' || body.mediaType === 'video'
+          ? body.mediaType
+          : 'none',
+      driveMedia: safeDriveMedia,
+      format:
+        body.format === 'short_video' || body.format === 'carousel'
+          ? body.format
+          : 'feed',
+      scheduledFor:
+        typeof body.scheduledFor === 'string' && body.scheduledFor.trim()
+          ? body.scheduledFor.trim()
+          : null,
+      platformOverrides: body.platformOverrides ?? {},
+    };
+
+    const connectedAccounts = listPublicAccounts();
+    const validation = validatePostForPlatforms(
+      input,
+      selectedPlatforms,
+      connectedAccounts
+    );
+
+    if (!validation.valid) {
+      const firstError =
+        validation.globalErrors[0] ||
+        selectedPlatforms
+          .flatMap((p) => validation.perPlatform[p].errors)
+          .find(Boolean) ||
+        'Validasi postingan gagal.';
+      res.status(400).json({ error: firstError, validation });
+      return;
+    }
+
+    const dispatchResults = await Promise.all(
+      selectedPlatforms.map(async (platform) => {
+        const storedAccount = getStoredAccount(platform);
+        if (!storedAccount) {
+          throw new Error(`Akun ${platform} tidak ditemukan.`);
+        }
+        const formattedText = composePlatformPayload(input, platform);
+        return dispatchToPlatformAccount({
+          account: storedAccount,
+          formattedText,
+          title: input.title,
+          mediaUrl: input.mediaUrl,
+          mediaType: input.mediaType,
+          scheduledFor: input.scheduledFor,
+        });
+      })
+    );
+
+    const now = new Date().toISOString();
+    const postRecord: CrossPostRecord = {
+      id: `post_${crypto.randomBytes(5).toString('hex')}`,
+      title: input.title,
+      caption: input.caption,
+      hashtags: input.hashtags,
+      linkUrl: input.linkUrl,
+      mediaUrl: input.mediaUrl,
+      mediaType: input.mediaType,
+      driveMedia: safeDriveMedia,
+      format: input.format,
+      status: deriveOverallPostStatus(dispatchResults, input.scheduledFor),
+      scheduledFor: input.scheduledFor,
+      createdAt: now,
+      updatedAt: now,
+      platformOverrides: input.platformOverrides ?? {},
+      platformLinks: dispatchResults,
+    };
+
+    savePost(postRecord);
+    res.json({ post: postRecord });
+  });
+
+  app.post('/api/posts/:id/sync-missing', async (req, res) => {
+    const existing = getPostById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Postingan tidak ditemukan.' });
+      return;
+    }
+
+    const linkedSet = new Set(existing.platformLinks.map((l) => l.platform));
+    const missingConnected = listPublicAccounts().filter(
+      (acc) => !linkedSet.has(acc.platform)
+    );
+
+    if (missingConnected.length === 0) {
+      res.json({ post: existing });
+      return;
+    }
+
+    const input: MasterPostInput = {
+      title: existing.title,
+      caption: existing.caption,
+      hashtags: existing.hashtags,
+      linkUrl: existing.linkUrl,
+      mediaUrl: existing.mediaUrl,
+      mediaType: existing.mediaType,
+      format: existing.format,
+      scheduledFor: existing.scheduledFor,
+      platformOverrides: existing.platformOverrides,
+    };
+
+    const newLinks = await Promise.all(
+      missingConnected.map(async (acc) => {
+        const stored = getStoredAccount(acc.platform);
+        if (!stored) return null;
+        return dispatchToPlatformAccount({
+          account: stored,
+          formattedText: composePlatformPayload(input, acc.platform),
+          title: existing.title,
+          mediaUrl: existing.mediaUrl,
+          mediaType: existing.mediaType,
+          scheduledFor: existing.scheduledFor,
+        });
+      })
+    );
+
+    const mergedLinks = [
+      ...existing.platformLinks,
+      ...newLinks.filter((l): l is PlatformPostLink => l !== null),
+    ];
+
+    const updated: CrossPostRecord = {
+      ...existing,
+      platformLinks: mergedLinks,
+      status: deriveOverallPostStatus(mergedLinks, existing.scheduledFor),
+      updatedAt: new Date().toISOString(),
+    };
+
+    savePost(updated);
+    res.json({ post: updated });
+  });
+
+  app.post('/api/posts/:id/retry/:platform', async (req, res) => {
+    const rawPlatform = req.params.platform;
+    if (!isPlatformId(rawPlatform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+    const existing = getPostById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Postingan tidak ditemukan.' });
+      return;
+    }
+    const storedAccount = getStoredAccount(rawPlatform);
+    if (!storedAccount) {
+      res.status(400).json({ error: `Akun ${PLATFORM_SPECS[rawPlatform].name} belum terhubung.` });
+      return;
+    }
+
+    const formattedText = composePlatformPayload(existing, rawPlatform);
+    const retried = await dispatchToPlatformAccount({
+      account: storedAccount,
+      formattedText,
+      title: existing.title,
+      mediaUrl: existing.mediaUrl,
+      mediaType: existing.mediaType,
+      scheduledFor: existing.scheduledFor,
+    });
+
+    const nextLinks = existing.platformLinks.some((l) => l.platform === rawPlatform)
+      ? existing.platformLinks.map((l) => (l.platform === rawPlatform ? retried : l))
+      : [...existing.platformLinks, retried];
+
+    const updated: CrossPostRecord = {
+      ...existing,
+      platformLinks: nextLinks,
+      status: deriveOverallPostStatus(nextLinks, existing.scheduledFor),
+      updatedAt: new Date().toISOString(),
+    };
+
+    savePost(updated);
+    res.json({ post: updated });
+  });
+
+  app.post('/api/posts/:id/publish-now', async (req, res) => {
+    const existing = getPostById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Postingan tidak ditemukan.' });
+      return;
+    }
+
+    const targets = existing.platformLinks.map((l) => l.platform);
+    const updatedLinks = await Promise.all(
+      targets.map(async (platform) => {
+        const storedAccount = getStoredAccount(platform);
+        if (!storedAccount) {
+          const prev = existing.platformLinks.find((l) => l.platform === platform)!;
+          return {
+            ...prev,
+            status: 'failed' as const,
+            errorMessage: `Akun ${PLATFORM_SPECS[platform].name} tidak lagi terhubung.`,
+          };
+        }
+        return dispatchToPlatformAccount({
+          account: storedAccount,
+          formattedText: composePlatformPayload(existing, platform),
+          title: existing.title,
+          mediaUrl: existing.mediaUrl,
+          mediaType: existing.mediaType,
+          scheduledFor: null,
+        });
+      })
+    );
+
+    const updated: CrossPostRecord = {
+      ...existing,
+      scheduledFor: null,
+      platformLinks: updatedLinks,
+      status: deriveOverallPostStatus(updatedLinks, null),
+      updatedAt: new Date().toISOString(),
+    };
+
+    savePost(updated);
+    res.json({ post: updated });
+  });
+
+  app.delete('/api/posts/:id', (req, res) => {
+    const deleted = deletePostById(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Postingan tidak ditemukan.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const isHmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: isHmrDisabled ? false : { server: httpServer },
+        ws: { server: httpServer },
+        allowedHosts: true,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`SatukanPost server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start SatukanPost server:', err);
+  process.exit(1);
+});
