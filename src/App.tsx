@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   PLATFORM_SPECS,
+  computeWorkspaceMetrics,
   isPlatformId,
   type ConnectedAccount,
   type CrossPostRecord,
@@ -15,12 +16,10 @@ import { HistoryLinksView } from './components/HistoryLinksView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OAuthGuideView } from './components/OAuthGuideView';
 import { OfflineBanner } from './components/OfflineBanner';
-import { PWAInstallButton } from './components/PWAInstallButton';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { StudioComposer } from './components/StudioComposer';
 import { useGoogleDrive } from './hooks/useGoogleDrive';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { usePWAInstall } from './hooks/usePWAInstall';
 
 const OFFLINE_CACHE_KEY = 'satukanpost_public_workspace_v1';
 
@@ -73,7 +72,6 @@ export default function App() {
   } | null>(null);
 
   const isOnline = useOnlineStatus();
-  const { isInstalled } = usePWAInstall();
   const drive = useGoogleDrive();
 
   const fetchWorkspace = useCallback(async () => {
@@ -128,8 +126,32 @@ export default function App() {
     }
   }, []);
 
-  // Listen for cross-origin OAuth popup completion messages
   useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [activeSection]);
+
+  // Listen for cross-origin OAuth popup completion messages + BroadcastChannel fallback
+  useEffect(() => {
+    const handleOAuthSuccessPayload = (rawPlat: unknown) => {
+      const plat =
+        typeof rawPlat === 'string' && isPlatformId(rawPlat)
+          ? PLATFORM_SPECS[rawPlat].name
+          : 'Platform';
+      setBanner({
+        type: 'success',
+        message: `Akun ${plat} berhasil terhubung melalui OAuth resmi.`,
+      });
+      setModalPlatform(null);
+      void fetchWorkspace();
+    };
+
+    const handleOAuthErrorPayload = (rawMessage: unknown) => {
+      setBanner({
+        type: 'error',
+        message: String(rawMessage || 'Otorisasi OAuth dibatalkan atau gagal.'),
+      });
+    };
+
     const handleMessage = (event: MessageEvent) => {
       const origin = event.origin;
       if (
@@ -141,29 +163,30 @@ export default function App() {
       }
 
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        const rawPlat: unknown = event.data.platform;
-        const plat =
-          typeof rawPlat === 'string' && isPlatformId(rawPlat)
-            ? PLATFORM_SPECS[rawPlat].name
-            : 'Platform';
-        setBanner({
-          type: 'success',
-          message: `Akun ${plat} berhasil terhubung melalui OAuth resmi.`,
-        });
-        setModalPlatform(null);
-        void fetchWorkspace();
+        handleOAuthSuccessPayload(event.data.platform);
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        setBanner({
-          type: 'error',
-          message: String(
-            event.data.message || 'Otorisasi OAuth dibatalkan atau gagal.'
-          ),
-        });
+        handleOAuthErrorPayload(event.data.message);
       }
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('satukanpost_oauth');
+      channel.onmessage = (event) => {
+        if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+          handleOAuthSuccessPayload(event.data.platform);
+        } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+          handleOAuthErrorPayload(event.data.message);
+        }
+      };
+    }
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      channel?.close();
+    };
   }, [fetchWorkspace]);
 
   const handleStartOAuth = async (platform: PlatformId) => {
@@ -226,13 +249,21 @@ export default function App() {
     await fetchWorkspace();
   };
 
-  const handleConnectAllSandbox = async () => {
+  const handleConnectAllSandbox = async (opts?: {
+    brandName?: string;
+    brandHandle?: string;
+    overwrite?: boolean;
+  }) => {
     setConnectingAll(true);
     setBanner(null);
     try {
       await apiRequest('/api/accounts/connect-all-sandbox', {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          brandName: opts?.brandName,
+          brandHandle: opts?.brandHandle,
+          overwrite: opts?.overwrite,
+        }),
       });
       setBanner({
         type: 'success',
@@ -257,54 +288,143 @@ export default function App() {
     platform: PlatformId,
     nextValue: boolean
   ) => {
-    await apiRequest(`/api/accounts/${platform}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ autoSelectByDefault: nextValue }),
-    });
-    await fetchWorkspace();
+    try {
+      await apiRequest(`/api/accounts/${platform}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ autoSelectByDefault: nextValue }),
+      });
+      await fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Gagal memperbarui pengaturan akun.',
+      });
+    }
   };
 
   const handleDisconnect = async (platform: PlatformId) => {
-    await apiRequest(`/api/accounts/${platform}`, { method: 'DELETE' });
-    setBanner({
-      type: 'success',
-      message: `Koneksi ${PLATFORM_SPECS[platform].name} diputuskan.`,
-    });
-    await fetchWorkspace();
+    try {
+      await apiRequest(`/api/accounts/${platform}`, { method: 'DELETE' });
+      setBanner({
+        type: 'success',
+        message: `Koneksi ${PLATFORM_SPECS[platform].name} diputuskan.`,
+      });
+      await fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Gagal memutuskan akun platform.',
+      });
+    }
   };
 
-  const handlePostPublished = (_post: CrossPostRecord) => {
+  const applyPostRecordUpdate = useCallback((nextPost: CrossPostRecord) => {
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const exists = prev.posts.some((p) => p.id === nextPost.id);
+      const nextPosts = exists
+        ? prev.posts.map((p) => (p.id === nextPost.id ? nextPost : p))
+        : [nextPost, ...prev.posts];
+      const nextWorkspace = {
+        ...prev,
+        posts: nextPosts,
+        metrics: computeWorkspaceMetrics(prev.accounts, nextPosts),
+      };
+      try {
+        localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
+      } catch {
+        // ignore quota errors
+      }
+      return nextWorkspace;
+    });
+  }, []);
+
+  const handlePostPublished = (post: CrossPostRecord) => {
+    applyPostRecordUpdate(post);
     void fetchWorkspace();
   };
 
   const handleSyncMissing = async (postId: string) => {
-    await apiRequest(`/api/posts/${postId}/sync-missing`, { method: 'POST' });
-    setBanner({
-      type: 'success',
-      message: 'Postingan berhasil ditautkan ke akun platform tersisa.',
-    });
-    await fetchWorkspace();
+    try {
+      const res = await apiRequest<{ post: CrossPostRecord }>(
+        `/api/posts/${postId}/sync-missing`,
+        { method: 'POST' }
+      );
+      applyPostRecordUpdate(res.post);
+      setBanner({
+        type: 'success',
+        message: 'Postingan berhasil ditautkan ke akun platform tersisa.',
+      });
+      void fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Gagal menautkan postingan ke akun tersisa.',
+      });
+    }
   };
 
   const handlePublishNow = async (postId: string) => {
-    await apiRequest(`/api/posts/${postId}/publish-now`, { method: 'POST' });
-    setBanner({
-      type: 'success',
-      message: 'Postingan terjadwal berhasil diterbitkan sekarang ke seluruh akun target.',
-    });
-    await fetchWorkspace();
+    try {
+      const res = await apiRequest<{ post: CrossPostRecord }>(
+        `/api/posts/${postId}/publish-now`,
+        { method: 'POST' }
+      );
+      applyPostRecordUpdate(res.post);
+      setBanner({
+        type: 'success',
+        message: 'Postingan terjadwal berhasil diterbitkan sekarang ke seluruh akun target.',
+      });
+      void fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Gagal menerbitkan postingan terjadwal.',
+      });
+    }
   };
 
   const handleRetryPlatform = async (postId: string, platform: PlatformId) => {
-    await apiRequest(`/api/posts/${postId}/retry/${platform}`, {
-      method: 'POST',
-    });
-    await fetchWorkspace();
+    try {
+      const res = await apiRequest<{ post: CrossPostRecord }>(
+        `/api/posts/${postId}/retry/${platform}`,
+        { method: 'POST' }
+      );
+      applyPostRecordUpdate(res.post);
+      void fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : `Gagal mengulang publikasi ${PLATFORM_SPECS[platform].name}.`,
+      });
+    }
   };
 
   const handleDeletePost = async (postId: string) => {
-    await apiRequest(`/api/posts/${postId}`, { method: 'DELETE' });
-    await fetchWorkspace();
+    try {
+      await apiRequest(`/api/posts/${postId}`, { method: 'DELETE' });
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextPosts = prev.posts.filter((p) => p.id !== postId);
+        return {
+          ...prev,
+          posts: nextPosts,
+          metrics: computeWorkspaceMetrics(prev.accounts, nextPosts),
+        };
+      });
+      void fetchWorkspace();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Gagal menghapus riwayat postingan.',
+      });
+    }
   };
 
   const accounts = workspace?.accounts ?? [];
@@ -358,23 +478,10 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="lg:hidden">
-              {!isInstalled ? (
-                <PWAInstallButton variant="header" />
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveSection(currentMeta.targetSection)}
-                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-                >
-                  {currentMeta.primaryActionLabel}
-                </button>
-              )}
-            </div>
             <button
               type="button"
               onClick={() => setActiveSection(currentMeta.targetSection)}
-              className="hidden lg:inline-flex px-4 py-2 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[38px] px-3 lg:px-4 py-1.5 lg:py-2 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
               {currentMeta.primaryActionLabel}
             </button>
@@ -441,6 +548,7 @@ export default function App() {
                   onOpenConnectModal={(plat) => setModalPlatform(plat)}
                   onConnectAllSandbox={handleConnectAllSandbox}
                   onPostPublished={handlePostPublished}
+                  onViewHistory={() => setActiveSection('history')}
                   connectingAll={connectingAll}
                 />
               )}

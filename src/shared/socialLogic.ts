@@ -233,6 +233,18 @@ export function isPlatformId(value: string): value is PlatformId {
   return (PLATFORM_ORDER as readonly string[]).includes(value);
 }
 
+export function isRealOAuthCredentialValue(value: string | undefined | null): boolean {
+  const trimmed = (value ?? '').trim();
+  if (trimmed.length < 8) return false;
+  if (/^(my_|your_|replace_|placeholder|example|dummy|test_|changeme|12345|00000|xxxxx)/i.test(trimmed)) {
+    return false;
+  }
+  if (/^[0-9]+$/.test(trimmed) && trimmed.length < 10) {
+    return false;
+  }
+  return true;
+}
+
 export function normalizeHandle(platform: PlatformId, rawHandle: string): string {
   const trimmed = rawHandle.trim().replace(/\s+/g, '');
   if (!trimmed) {
@@ -334,6 +346,79 @@ export function sanitizeMediaOrExternalUrl(rawUrl: string): string | null {
     return trimmed;
   }
   return sanitizeExternalUrl(trimmed);
+}
+
+export function normalizeExternalUrlInput(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function sanitizePlatformOverrides(
+  raw: unknown
+): Partial<Record<PlatformId, string>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: Partial<Record<PlatformId, string>> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (isPlatformId(key) && typeof val === 'string') {
+      clean[key] = val;
+    }
+  }
+  return clean;
+}
+
+export function parseJsonTextSafe(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export function formatHttpFailureMessage(
+  status: number,
+  parsedBody: unknown,
+  fallbackMessage?: string
+): string {
+  if (
+    parsedBody &&
+    typeof parsedBody === 'object' &&
+    'error' in parsedBody &&
+    typeof (parsedBody as { error?: unknown }).error === 'string' &&
+    (parsedBody as { error: string }).error.trim()
+  ) {
+    return (parsedBody as { error: string }).error.trim();
+  }
+  if (status === 401 || status === 403) {
+    return 'Akses permintaan ditolak sementara. Silakan muat ulang halaman lalu coba kembali.';
+  }
+  if (status === 404) {
+    return 'Layanan yang diminta tidak ditemukan di server. Silakan muat ulang aplikasi.';
+  }
+  if (status === 413) {
+    return 'Ukuran data melebihi batas satu permintaan. Gunakan tombol Unggah Foto / Video (maks 1 GB).';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'Server sedang memulai ulang atau sibuk. Tunggu beberapa detik lalu coba kembali.';
+  }
+  return (
+    fallbackMessage ||
+    `Terjadi gangguan server (kode ${status}). Silakan coba kembali.`
+  );
 }
 
 export const ALLOWED_IMAGE_MIME_TYPES = [
@@ -485,6 +570,51 @@ export function composePlatformPayload(
   const body = title && caption ? `${title}\n\n${caption}` : caption || title;
   const parts = [body, tags, link].filter(Boolean);
   return parts.join('\n\n');
+}
+
+export function fitTextToCharLimit(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 3) return trimmed.slice(0, maxChars);
+
+  const cutoff = maxChars - 1;
+  const slice = trimmed.slice(0, cutoff);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cleanCut =
+    lastSpace >= Math.floor(cutoff * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cleanCut.trimEnd()}…`;
+}
+
+export function buildAutoFitOverrides(
+  input: MasterPostInput,
+  selectedPlatforms: PlatformId[]
+): Partial<Record<PlatformId, string>> {
+  const nextOverrides: Partial<Record<PlatformId, string>> = {
+    ...(input.platformOverrides ?? {}),
+  };
+  const link = sanitizeExternalUrl(input.linkUrl) ?? '';
+  const baseBody = (input.caption.trim() || input.title.trim()).trim();
+  const tags = normalizeHashtags(input.hashtags);
+
+  for (const platform of selectedPlatforms) {
+    const spec = PLATFORM_SPECS[platform];
+    const composed = composePlatformPayload(
+      { ...input, platformOverrides: nextOverrides },
+      platform
+    );
+    if (composed.length <= spec.maxCaptionLength) continue;
+
+    if (link && link.length + 12 <= spec.maxCaptionLength) {
+      const budget = spec.maxCaptionLength - link.length - 2;
+      const bodyWithTags = [baseBody, tags].filter(Boolean).join(' ');
+      const fittedBody = fitTextToCharLimit(bodyWithTags, budget);
+      nextOverrides[platform] = fittedBody ? `${fittedBody} ${link}` : link.slice(0, spec.maxCaptionLength);
+    } else {
+      nextOverrides[platform] = fitTextToCharLimit(composed, spec.maxCaptionLength);
+    }
+  }
+
+  return nextOverrides;
 }
 
 export function validatePostForPlatforms(

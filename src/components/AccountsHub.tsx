@@ -1,4 +1,5 @@
-import { ExternalLink, HardDrive, Link2, LogOut, RefreshCw, Unlink } from 'lucide-react';
+import { ExternalLink, HardDrive, Link2, LogOut, RefreshCw, SlidersHorizontal, Unlink } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
 import type { GoogleDriveState } from '../hooks/useGoogleDrive';
 import {
   PLATFORM_ORDER,
@@ -16,7 +17,11 @@ interface AccountsHubProps {
   oauthStatuses: Record<PlatformId, PlatformOAuthConfigStatus>;
   drive: GoogleDriveState;
   onOpenConnectModal: (platform: PlatformId) => void;
-  onConnectAllSandbox: () => Promise<void>;
+  onConnectAllSandbox: (opts?: {
+    brandName?: string;
+    brandHandle?: string;
+    overwrite?: boolean;
+  }) => Promise<void>;
   onToggleAutoSelect: (platform: PlatformId, nextValue: boolean) => Promise<void>;
   onDisconnect: (platform: PlatformId) => Promise<void>;
   connectingAll: boolean;
@@ -32,34 +37,110 @@ export function AccountsHub({
   onDisconnect,
   connectingAll,
 }: AccountsHubProps) {
+  const [showBulkForm, setShowBulkForm] = useState(false);
+  const [brandName, setBrandName] = useState('');
+  const [brandHandle, setBrandHandle] = useState('');
+
   const accountMap = new Map<PlatformId, ConnectedAccount>();
   for (const acc of accounts) {
     accountMap.set(acc.platform, acc);
   }
 
+  const handleBulkSync = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!brandName.trim() && !brandHandle.trim()) return;
+    await onConnectAllSandbox({
+      brandName: brandName.trim() || undefined,
+      brandHandle: brandHandle.trim() || undefined,
+      overwrite: true,
+    });
+    setShowBulkForm(false);
+  };
+
   return (
     <div className="space-y-5 sm:space-y-6">
-      <div className="bg-[#0B0F17] text-white border border-slate-800 rounded-2xl sm:rounded-xl p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="font-display text-lg font-bold text-white">
-            Integrasi 6 Platform Media Sosial
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-300 max-w-2xl">
-            Pastikan seluruh kanal aktif agar setiap konten teks, foto, atau video yang Anda terbitkan otomatis tertaut ke profil YouTube, Instagram, TikTok, Threads, X, dan Facebook.
-          </p>
+      <div className="bg-[#0B0F17] text-white border border-slate-800 rounded-2xl sm:rounded-xl p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="font-display text-lg font-bold text-white">
+              Integrasi 6 Platform Media Sosial
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-300 max-w-2xl">
+              Pastikan seluruh kanal aktif agar setiap konten teks, foto, atau video yang Anda terbitkan otomatis tertaut ke profil YouTube, Instagram, TikTok, Threads, X, dan Facebook.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowBulkForm((v) => !v)}
+              aria-expanded={showBulkForm}
+              className="min-h-[44px] px-3.5 py-2.5 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Atur Username 6 Akun</span>
+            </button>
+
+            {accounts.length < PLATFORM_ORDER.length && (
+              <button
+                type="button"
+                onClick={() => void onConnectAllSandbox()}
+                disabled={connectingAll}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                {connectingAll
+                  ? 'Menghubungkan...'
+                  : 'Hubungkan Semua 6 Akun'}
+              </button>
+            )}
+          </div>
         </div>
 
-        {accounts.length < PLATFORM_ORDER.length && (
-          <button
-            type="button"
-            onClick={onConnectAllSandbox}
-            disabled={connectingAll}
-            className="min-h-[44px] px-4 py-2.5 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+        {showBulkForm && (
+          <form
+            onSubmit={handleBulkSync}
+            className="pt-4 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
           >
-            {connectingAll
-              ? 'Menghubungkan...'
-              : 'Hubungkan Semua 6 Akun (Sandbox)'}
-          </button>
+            <div>
+              <label
+                htmlFor="bulk-brand-name"
+                className="block text-[11px] font-medium text-slate-300 mb-1"
+              >
+                Nama Brand / Channel
+              </label>
+              <input
+                id="bulk-brand-name"
+                type="text"
+                value={brandName}
+                onChange={(e) => setBrandName(e.target.value)}
+                placeholder="Contoh: Toko Kreatif Nusantara"
+                className="w-full px-3 py-2 rounded-lg border border-slate-700 bg-slate-900 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#F97316]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="bulk-brand-handle"
+                className="block text-[11px] font-medium text-slate-300 mb-1"
+              >
+                Username / Handle Seragam
+              </label>
+              <input
+                id="bulk-brand-handle"
+                type="text"
+                value={brandHandle}
+                onChange={(e) => setBrandHandle(e.target.value)}
+                placeholder="Contoh: @tokokreatif"
+                className="w-full px-3 py-2 rounded-lg border border-slate-700 bg-slate-900 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-[#F97316]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={connectingAll || (!brandName.trim() && !brandHandle.trim())}
+              className="min-h-[38px] px-4 py-2 rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {connectingAll ? 'Menyimpan...' : 'Terapkan & Hubungkan ke 6 Akun'}
+            </button>
+          </form>
         )}
       </div>
 

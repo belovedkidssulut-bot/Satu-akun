@@ -26,9 +26,13 @@ import { uploadLocalMediaToGoogleDrive } from '../services/googleDriveApi';
 import {
   PLATFORM_ORDER,
   PLATFORM_SPECS,
+  buildAutoFitOverrides,
   composePlatformPayload,
   formatByteSize,
+  formatHttpFailureMessage,
   getMediaDeliveryLabel,
+  normalizeExternalUrlInput,
+  parseJsonTextSafe,
   validateMediaUpload,
   validatePostForPlatforms,
   type ConnectedAccount,
@@ -52,6 +56,7 @@ interface StudioComposerProps {
   onOpenConnectModal: (platform: PlatformId) => void;
   onConnectAllSandbox: () => Promise<void>;
   onPostPublished: (post: CrossPostRecord) => void;
+  onViewHistory?: () => void;
   connectingAll: boolean;
 }
 
@@ -98,6 +103,7 @@ export function StudioComposer({
   onOpenConnectModal,
   onConnectAllSandbox,
   onPostPublished,
+  onViewHistory,
   connectingAll,
 }: StudioComposerProps) {
   const [title, setTitle] = useState('');
@@ -316,7 +322,9 @@ export function StudioComposer({
     try {
       const initRes = await fetch('/api/media/upload-init', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/json',
           'X-Requested-With': 'SatukanPost',
         },
@@ -326,39 +334,89 @@ export function StudioComposer({
         }),
         signal: controller.signal,
       });
-      const initData = (await initRes.json()) as {
+      const initData = parseJsonTextSafe(await initRes.text()) as {
         uploadId?: string;
         chunkSize?: number;
         error?: string;
-      };
-      if (!initRes.ok || !initData.uploadId) {
-        throw new Error(initData.error || 'Gagal memulai unggahan media.');
+      } | null;
+      if (!initRes.ok || !initData?.uploadId) {
+        throw new Error(
+          formatHttpFailureMessage(
+            initRes.status,
+            initData,
+            'Gagal memulai unggahan media.'
+          )
+        );
       }
 
       const uploadId = initData.uploadId;
       uploadAbortRef.current.uploadId = uploadId;
-      const chunkSize = initData.chunkSize ?? 4 * 1024 * 1024;
+      const chunkSize = Math.min(initData.chunkSize ?? 2 * 1024 * 1024, 2 * 1024 * 1024);
       let offset = 0;
 
       while (offset < file.size) {
         const end = Math.min(offset + chunkSize, file.size);
         const chunkBlob = file.slice(offset, end);
-        const chunkRes = await fetch(
-          `/api/media/upload-chunk/${encodeURIComponent(uploadId)}`,
-          {
-            method: 'POST',
-            headers: {
-              'X-Requested-With': 'SatukanPost',
-              'Content-Type': 'application/octet-stream',
-            },
-            body: chunkBlob,
-            signal: controller.signal,
+
+        let chunkOk = false;
+        let lastChunkError: Error | null = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const chunkRes = await fetch(
+              `/api/media/upload-chunk/${encodeURIComponent(uploadId)}`,
+              {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                  Accept: 'application/json',
+                  'X-Requested-With': 'SatukanPost',
+                  'X-Chunk-Offset': String(offset),
+                  'Content-Type': 'application/octet-stream',
+                },
+                body: chunkBlob,
+                signal: controller.signal,
+              }
+            );
+            const chunkData = parseJsonTextSafe(await chunkRes.text()) as {
+              error?: string;
+            } | null;
+            if (!chunkRes.ok) {
+              if (attempt < 3 && (chunkRes.status === 502 || chunkRes.status === 503 || chunkRes.status === 504)) {
+                await new Promise((r) => setTimeout(r, 400 * attempt));
+                continue;
+              }
+              throw new Error(
+                formatHttpFailureMessage(
+                  chunkRes.status,
+                  chunkData,
+                  'Gagal mengunggah potongan media.'
+                )
+              );
+            }
+            chunkOk = true;
+            break;
+          } catch (chunkErr) {
+            if (chunkErr instanceof DOMException && chunkErr.name === 'AbortError') {
+              throw chunkErr;
+            }
+            const isNetErr =
+              chunkErr instanceof TypeError ||
+              (chunkErr instanceof Error && /failed to fetch|networkerror|load failed/i.test(chunkErr.message));
+            if (isNetErr && attempt < 3) {
+              await new Promise((r) => setTimeout(r, 400 * attempt));
+              continue;
+            }
+            lastChunkError =
+              chunkErr instanceof Error
+                ? chunkErr
+                : new Error('Gagal mengunggah potongan media.');
+            break;
           }
-        );
-        const chunkData = (await chunkRes.json()) as { error?: string };
-        if (!chunkRes.ok) {
-          throw new Error(chunkData.error || 'Gagal mengunggah potongan media.');
         }
+        if (!chunkOk) {
+          throw lastChunkError ?? new Error('Gagal mengunggah potongan media.');
+        }
+
         offset = end;
         setUploadProgress({
           loaded: offset,
@@ -371,7 +429,9 @@ export function StudioComposer({
         `/api/media/upload-complete/${encodeURIComponent(uploadId)}`,
         {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
+            Accept: 'application/json',
             'Content-Type': 'application/json',
             'X-Requested-With': 'SatukanPost',
           },
@@ -379,14 +439,20 @@ export function StudioComposer({
           signal: controller.signal,
         }
       );
-      const payload = (await completeRes.json()) as {
+      const payload = parseJsonTextSafe(await completeRes.text()) as {
         mediaUrl?: string;
         mediaType?: 'image' | 'video';
         byteSize?: number;
         error?: string;
-      };
-      if (!completeRes.ok || !payload.mediaUrl || !payload.mediaType) {
-        throw new Error(payload.error || 'Unggah media gagal.');
+      } | null;
+      if (!completeRes.ok || !payload?.mediaUrl || !payload?.mediaType) {
+        throw new Error(
+          formatHttpFailureMessage(
+            completeRes.status,
+            payload,
+            'Unggah media gagal.'
+          )
+        );
       }
 
       setUploadProgress({ loaded: file.size, total: file.size, percent: 100 });
@@ -434,8 +500,29 @@ export function StudioComposer({
     await uploadMediaFile(file);
   };
 
+  const getDefaultScheduleString = () => {
+    const dt = new Date(Date.now() + 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  };
+
+  const hasLengthOverflow = useMemo(
+    () =>
+      selectedPlatforms.some((p) =>
+        validation.perPlatform[p].errors.some((e) => e.includes('melebihi batas'))
+      ),
+    [selectedPlatforms, validation]
+  );
+
+  const handleAutoFitOverrides = () => {
+    const fitted = buildAutoFitOverrides(masterInput, selectedPlatforms);
+    setPlatformOverrides(fitted);
+    setShowOverrides(true);
+    setFormError(null);
+  };
+
   const handleApplyMediaUrl = () => {
-    const trimmed = mediaUrlInput.trim();
+    const trimmed = normalizeExternalUrlInput(mediaUrlInput);
     if (!trimmed) {
       setMediaUrl('');
       setMediaType('none');
@@ -454,6 +541,7 @@ export function StudioComposer({
     setFormError(null);
     const isVideo = /\.(mp4|webm|mov)(\?|$)/i.test(trimmed);
     setMediaUrl(trimmed);
+    setMediaUrlInput(trimmed);
     setMediaType(isVideo ? 'video' : 'image');
     setMediaFileInfo(null);
     setDriveMedia(null);
@@ -481,11 +569,51 @@ export function StudioComposer({
     setFormError(null);
     setLastPublishedResult(null);
 
-    if (!validation.valid) {
+    if (scheduleEnabled && !scheduledFor) {
+      setFormError('Pilih tanggal dan jam terbit terlebih dahulu, atau matikan opsi penjadwalan.');
+      return;
+    }
+
+    const normalizedLink = normalizeExternalUrlInput(linkUrl);
+    if (normalizedLink !== linkUrl) {
+      setLinkUrl(normalizedLink);
+    }
+
+    let effectiveMediaUrl = mediaUrl;
+    let effectiveMediaType = mediaType;
+    const rawUrlInput = normalizeExternalUrlInput(mediaUrlInput);
+    if (rawUrlInput && rawUrlInput !== mediaUrl) {
+      if (
+        !rawUrlInput.startsWith('http://') &&
+        !rawUrlInput.startsWith('https://') &&
+        !rawUrlInput.startsWith('/')
+      ) {
+        setFormError('URL media harus dimulai dengan https:// atau http://.');
+        return;
+      }
+      effectiveMediaUrl = rawUrlInput;
+      effectiveMediaType = /\.(mp4|webm|mov)(\?|$)/i.test(rawUrlInput) ? 'video' : 'image';
+      setMediaUrl(effectiveMediaUrl);
+      setMediaUrlInput(effectiveMediaUrl);
+      setMediaType(effectiveMediaType);
+    }
+
+    const effectiveValidation = validatePostForPlatforms(
+      {
+        ...masterInput,
+        linkUrl: normalizedLink,
+        mediaUrl: effectiveMediaUrl,
+        mediaType: effectiveMediaType,
+      },
+      selectedPlatforms,
+      accounts
+    );
+
+    if (!effectiveValidation.valid) {
       const firstErr =
-        validation.globalErrors[0] ||
+        effectiveValidation.globalErrors[0] ||
         selectedPlatforms
-          .flatMap((p) => validation.perPlatform[p].errors)
+          .flatMap((p) => effectiveValidation.perPlatform[p].errors)
           .find(Boolean) ||
         'Periksa kembali isi postingan Anda.';
       setFormError(firstErr);
@@ -500,9 +628,9 @@ export function StudioComposer({
           title,
           caption,
           hashtags,
-          linkUrl,
-          mediaUrl,
-          mediaType,
+          linkUrl: normalizedLink,
+          mediaUrl: effectiveMediaUrl,
+          mediaType: effectiveMediaType,
           driveMedia,
           format,
           scheduledFor: scheduleEnabled && scheduledFor ? scheduledFor : null,
@@ -513,11 +641,15 @@ export function StudioComposer({
 
       setLastPublishedResult(res.post);
       onPostPublished(res.post);
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       setTitle('');
       setCaption('');
       setHashtags('');
       setLinkUrl('');
       setPlatformOverrides({});
+      setShowOverrides(false);
       setScheduleEnabled(false);
       setScheduledFor('');
       handleClearMedia();
@@ -564,13 +696,24 @@ export function StudioComposer({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setLastPublishedResult(null)}
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
-            >
-              Tutup
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {onViewHistory && (
+                <button
+                  type="button"
+                  onClick={onViewHistory}
+                  className="text-xs font-semibold text-[#C83E1B] hover:underline whitespace-nowrap"
+                >
+                  Lihat Riwayat & Tautan
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setLastPublishedResult(null)}
+                className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+              >
+                Tutup
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -684,10 +827,21 @@ export function StudioComposer({
           {formError && (
             <div
               role="alert"
-              className="p-3 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5 text-sm text-red-700"
+              className="p-3 rounded-lg bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-2.5 text-sm text-red-700"
             >
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{formError}</span>
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+              {hasLengthOverflow && (
+                <button
+                  type="button"
+                  onClick={handleAutoFitOverrides}
+                  className="px-3 py-1.5 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 whitespace-nowrap shrink-0"
+                >
+                  Ringkas Otomatis (X/Threads)
+                </button>
+              )}
             </div>
           )}
 
@@ -766,9 +920,14 @@ export function StudioComposer({
                 />
                 <input
                   id="post-link"
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={linkUrl}
                   onChange={(e) => setLinkUrl(e.target.value)}
+                  onBlur={() => {
+                    const norm = normalizeExternalUrlInput(linkUrl);
+                    if (norm !== linkUrl) setLinkUrl(norm);
+                  }}
                   placeholder="https://situsanda.id/promo"
                   className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#C83E1B]"
                 />
@@ -922,6 +1081,18 @@ export function StudioComposer({
                 aria-label="URL media eksternal"
                 value={mediaUrlInput}
                 onChange={(e) => setMediaUrlInput(e.target.value)}
+                onBlur={() => {
+                  const trimmed = mediaUrlInput.trim();
+                  if (
+                    trimmed &&
+                    trimmed !== mediaUrl &&
+                    (trimmed.startsWith('http://') ||
+                      trimmed.startsWith('https://') ||
+                      trimmed.startsWith('/'))
+                  ) {
+                    handleApplyMediaUrl();
+                  }
+                }}
                 placeholder="Atau tempel URL foto/video https://..."
                 className="flex-1 px-3 py-2 rounded-lg border border-slate-200 text-xs font-mono text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#C83E1B]"
               />
@@ -1021,7 +1192,13 @@ export function StudioComposer({
                 <input
                   type="checkbox"
                   checked={scheduleEnabled}
-                  onChange={(e) => setScheduleEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setScheduleEnabled(checked);
+                    if (checked && !scheduledFor) {
+                      setScheduledFor(getDefaultScheduleString());
+                    }
+                  }}
                   className="rounded border-slate-300 text-[#C83E1B] focus:ring-[#C83E1B]"
                 />
                 <CalendarClock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
@@ -1193,6 +1370,21 @@ export function StudioComposer({
                 );
               })}
             </div>
+
+            {hasLengthOverflow && (
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-between gap-3 text-xs">
+                <span className="text-amber-900">
+                  Caption melebihi batas karakter X atau Threads.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAutoFitOverrides}
+                  className="px-2.5 py-1.5 rounded-md bg-amber-900 text-white font-semibold hover:bg-amber-950 whitespace-nowrap shrink-0"
+                >
+                  Ringkas Otomatis
+                </button>
+              </div>
+            )}
 
             <button
               type="submit"

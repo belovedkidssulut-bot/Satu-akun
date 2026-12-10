@@ -12,10 +12,12 @@ import {
   composePlatformPayload,
   computeWorkspaceMetrics,
   isPlatformId,
+  normalizeExternalUrlInput,
   normalizeHandle,
   normalizeHashtags,
   sanitizeExternalUrl,
   sanitizeMediaOrExternalUrl,
+  sanitizePlatformOverrides,
   validateMediaUpload,
   validatePostForPlatforms,
   type ContentFormat,
@@ -67,6 +69,23 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function getRequestOrigin(req: Request): string | undefined {
+  const forwardedHost = req.get('X-Forwarded-Host') || req.get('Host');
+  if (!forwardedHost) return undefined;
+  const cleanHost = forwardedHost.split(',')[0]?.trim();
+  if (!cleanHost || /[\s\\/@]/.test(cleanHost)) return undefined;
+  const rawProto = (req.get('X-Forwarded-Proto') || req.protocol || 'http').split(',')[0]?.trim().toLowerCase();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  return `${proto}://${cleanHost}`;
+}
+
+function extractPrimaryHost(rawHost: string | undefined): string | null {
+  if (!rawHost) return null;
+  const first = rawHost.split(',')[0]?.trim().toLowerCase();
+  if (!first || /[\s\\/@]/.test(first)) return null;
+  return first;
+}
+
 function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): void {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
     next();
@@ -74,27 +93,55 @@ function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): 
   }
 
   const customHeader = req.get('X-Requested-With');
-  const origin = req.get('Origin');
-  const host = req.get('X-Forwarded-Host') || req.get('Host');
-
   if (customHeader === 'SatukanPost') {
     next();
     return;
   }
 
-  if (origin && host) {
+  const host =
+    extractPrimaryHost(req.get('X-Forwarded-Host')) ||
+    extractPrimaryHost(req.get('Host'));
+  const origin = req.get('Origin');
+  const referer = req.get('Referer');
+  const appBase = getAppBaseUrl(getRequestOrigin(req));
+
+  const candidateOrigins = [origin, referer].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0
+  );
+
+  for (const candidate of candidateOrigins) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) {
+      const candidateUrl = new URL(candidate);
+      const candidateHost = candidateUrl.host.toLowerCase();
+      if (host && candidateHost === host) {
         next();
         return;
       }
+      if (appBase) {
+        const appHost = new URL(appBase).host.toLowerCase();
+        if (candidateHost === appHost) {
+          next();
+          return;
+        }
+      }
     } catch {
-      // fall through
+      // ignore invalid URL headers
     }
   }
 
   res.status(403).json({ error: 'Permintaan lintas situs ditolak.' });
+}
+
+type AsyncRouteHandler = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => Promise<void>;
+
+function asyncHandler(fn: AsyncRouteHandler) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 }
 
 function deriveOverallPostStatus(
@@ -178,7 +225,7 @@ async function startServer(): Promise<void> {
       type: ['application/octet-stream', 'image/*', 'video/*'],
       limit: '16mb',
     }),
-    async (req, res) => {
+    asyncHandler(async (req, res) => {
       const uploadId = req.params.uploadId;
       if (!UUID_RE.test(uploadId)) {
         res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
@@ -194,6 +241,29 @@ async function startServer(): Promise<void> {
       if (chunk.byteLength <= 0) {
         res.status(400).json({ error: 'Potongan berkas kosong.' });
         return;
+      }
+
+      const offsetHeader = req.get('X-Chunk-Offset');
+      if (offsetHeader !== undefined) {
+        const chunkOffset = Number(offsetHeader);
+        if (!Number.isInteger(chunkOffset) || chunkOffset < 0) {
+          res.status(400).json({ error: 'Offset potongan berkas tidak valid.' });
+          return;
+        }
+        if (chunkOffset + chunk.byteLength <= session.bytesReceived) {
+          res.json({
+            uploadId: session.id,
+            bytesReceived: session.bytesReceived,
+            totalBytes: session.expectedTotal,
+          });
+          return;
+        }
+        if (chunkOffset !== session.bytesReceived) {
+          res.status(409).json({
+            error: 'Urutan potongan unggahan tidak sinkron. Silakan ulangi unggahan media.',
+          });
+          return;
+        }
       }
 
       if (
@@ -215,7 +285,7 @@ async function startServer(): Promise<void> {
       } catch {
         res.status(500).json({ error: 'Gagal menyimpan potongan berkas.' });
       }
-    }
+    })
   );
 
   app.use(express.json({ limit: '22mb' }));
@@ -269,7 +339,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/media/upload-complete/:uploadId', async (req, res) => {
+  app.post('/api/media/upload-complete/:uploadId', asyncHandler(async (req, res) => {
     const uploadId = req.params.uploadId;
     if (!UUID_RE.test(uploadId)) {
       res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
@@ -316,9 +386,9 @@ async function startServer(): Promise<void> {
       await fs.promises.unlink(session.tempPath).catch(() => {});
       res.status(500).json({ error: 'Gagal menyelesaikan perakitan berkas media.' });
     }
-  });
+  }));
 
-  app.delete('/api/media/upload-abort/:uploadId', async (req, res) => {
+  app.delete('/api/media/upload-abort/:uploadId', asyncHandler(async (req, res) => {
     const uploadId = req.params.uploadId;
     if (!UUID_RE.test(uploadId)) {
       res.status(400).json({ error: 'ID sesi unggahan tidak valid.' });
@@ -330,9 +400,9 @@ async function startServer(): Promise<void> {
       await fs.promises.unlink(session.tempPath).catch(() => {});
     }
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/drive/import', async (req, res) => {
+  app.post('/api/drive/import', asyncHandler(async (req, res) => {
     const token = extractBearerToken(req);
     if (!token) {
       res.status(401).json({ error: 'Token Google Drive tidak ditemukan. Silakan masuk dengan Google.' });
@@ -350,9 +420,9 @@ async function startServer(): Promise<void> {
       }
       res.status(500).json({ error: 'Gagal mengimpor media dari Google Drive.' });
     }
-  });
+  }));
 
-  app.post('/api/drive/upload-local', async (req, res) => {
+  app.post('/api/drive/upload-local', asyncHandler(async (req, res) => {
     const token = extractBearerToken(req);
     if (!token) {
       res.status(401).json({ error: 'Token Google Drive tidak ditemukan. Silakan masuk dengan Google.' });
@@ -371,18 +441,19 @@ async function startServer(): Promise<void> {
       }
       res.status(500).json({ error: 'Gagal menyimpan media ke Google Drive.' });
     }
-  });
+  }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.get('/api/workspace', (_req, res) => {
+  app.get('/api/workspace', (req, res) => {
+    const reqOrigin = getRequestOrigin(req);
     const accounts = listPublicAccounts();
     const posts = listPosts();
     res.json({
-      appUrl: getAppBaseUrl(),
-      platformsConfigStatus: getAllPlatformOAuthStatuses(),
+      appUrl: getAppBaseUrl(reqOrigin),
+      platformsConfigStatus: getAllPlatformOAuthStatuses(reqOrigin),
       accounts,
       posts,
       metrics: computeWorkspaceMetrics(accounts, posts),
@@ -395,7 +466,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Platform tidak dikenal.' });
       return;
     }
-    const authPayload = buildPlatformAuthorizationUrl(rawPlatform);
+    const authPayload = buildPlatformAuthorizationUrl(rawPlatform, getRequestOrigin(req));
     res.json(authPayload);
   });
 
@@ -417,8 +488,14 @@ async function startServer(): Promise<void> {
   <body style="font-family:sans-serif;padding:24px;color:#0f172a">
     <p>Gagal menghubungkan akun: ${safeMsg}</p>
     <script>
+      var errPayload = { type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(errorParam || 'Otorisasi dibatalkan.')} };
+      if (typeof BroadcastChannel !== 'undefined') {
+        var ch = new BroadcastChannel('satukanpost_oauth');
+        ch.postMessage(errPayload);
+        ch.close();
+      }
       if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(errorParam || 'Otorisasi dibatalkan.')} }, '*');
+        window.opener.postMessage(errPayload, '*');
       }
     </script>
   </body>
@@ -436,7 +513,8 @@ async function startServer(): Promise<void> {
       const storedRecord = await exchangePlatformOAuthCode(
         rawPlatform,
         code,
-        pendingState.codeVerifier
+        pendingState.codeVerifier,
+        getRequestOrigin(req)
       );
       const publicAccount = upsertStoredAccount(storedRecord);
       res.send(`<!doctype html>
@@ -444,8 +522,14 @@ async function startServer(): Promise<void> {
   <body style="font-family:sans-serif;padding:24px;color:#0f172a">
     <p>Akun ${escapeHtml(PLATFORM_SPECS[rawPlatform].name)} (${escapeHtml(publicAccount.handle)}) berhasil terhubung. Jendela ini akan tertutup otomatis.</p>
     <script>
+      var okPayload = { type: 'OAUTH_AUTH_SUCCESS', platform: '${rawPlatform}', account: ${JSON.stringify(publicAccount)} };
+      if (typeof BroadcastChannel !== 'undefined') {
+        var ch = new BroadcastChannel('satukanpost_oauth');
+        ch.postMessage(okPayload);
+        ch.close();
+      }
       if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', platform: '${rawPlatform}', account: ${JSON.stringify(publicAccount)} }, '*');
+        window.opener.postMessage(okPayload, '*');
         window.close();
       } else {
         window.location.href = '/?oauth_connected=' + encodeURIComponent('${rawPlatform}');
@@ -460,8 +544,14 @@ async function startServer(): Promise<void> {
   <body style="font-family:sans-serif;padding:24px;color:#b91c1c">
     <p>Koneksi gagal: ${escapeHtml(message)}</p>
     <script>
+      var failPayload = { type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(message)} };
+      if (typeof BroadcastChannel !== 'undefined') {
+        var ch = new BroadcastChannel('satukanpost_oauth');
+        ch.postMessage(failPayload);
+        ch.close();
+      }
       if (window.opener) {
-        window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(message)} }, '*');
+        window.opener.postMessage(failPayload, '*');
       }
     </script>
   </body>
@@ -498,7 +588,7 @@ async function startServer(): Promise<void> {
     const normalizedHandle = normalizeHandle(body.platform, handleInput);
     let safeProfileUrl = buildProfileUrl(body.platform, normalizedHandle);
     if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
-      const sanitized = sanitizeExternalUrl(body.profileUrl);
+      const sanitized = sanitizeExternalUrl(normalizeExternalUrlInput(body.profileUrl));
       if (!sanitized) {
         res.status(400).json({
           error: 'URL profil harus menggunakan skema http:// atau https:// publik yang valid.',
@@ -519,7 +609,11 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/accounts/connect-all-sandbox', (req, res) => {
-    const body = (req.body || {}) as { brandHandle?: string; brandName?: string };
+    const body = (req.body || {}) as {
+      brandHandle?: string;
+      brandName?: string;
+      overwrite?: boolean;
+    };
     const brandHandle =
       typeof body.brandHandle === 'string' && body.brandHandle.trim()
         ? body.brandHandle.trim()
@@ -528,16 +622,22 @@ async function startServer(): Promise<void> {
       typeof body.brandName === 'string' && body.brandName.trim()
         ? body.brandName.trim()
         : '';
+    const shouldOverwrite = Boolean(body.overwrite);
 
     const connected = PLATFORM_ORDER.map((platform) => {
       const existing = getStoredAccount(platform);
-      if (existing) {
+      if (existing && (!shouldOverwrite || existing.connectionMode === 'oauth')) {
         return toPublicAccount(existing);
       }
+      const nextHandle = brandHandle
+        ? normalizeHandle(platform, brandHandle)
+        : existing?.handle || PLATFORM_SPECS[platform].defaultSandboxHandle;
+      const nextName =
+        brandName || existing?.displayName || PLATFORM_SPECS[platform].defaultSandboxName;
       const record = createSandboxAccountRecord(
         platform,
-        brandHandle || PLATFORM_SPECS[platform].defaultSandboxHandle,
-        brandName || PLATFORM_SPECS[platform].defaultSandboxName
+        nextHandle,
+        nextName
       );
       return upsertStoredAccount(record);
     });
@@ -561,7 +661,7 @@ async function startServer(): Promise<void> {
 
     let nextProfileUrl: string | undefined;
     if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
-      const sanitized = sanitizeExternalUrl(body.profileUrl);
+      const sanitized = sanitizeExternalUrl(normalizeExternalUrlInput(body.profileUrl));
       if (!sanitized) {
         res.status(400).json({ error: 'URL profil tidak valid.' });
         return;
@@ -662,8 +762,8 @@ async function startServer(): Promise<void> {
     res.sendFile(resolved);
   });
 
-  app.post('/api/posts/publish', async (req, res) => {
-    const body = req.body as {
+  app.post('/api/posts/publish', asyncHandler(async (req, res) => {
+    const body = (req.body || {}) as {
       title?: string;
       caption?: string;
       hashtags?: string;
@@ -683,27 +783,37 @@ async function startServer(): Promise<void> {
     };
 
     const selectedPlatforms = Array.isArray(body.selectedPlatforms)
-      ? body.selectedPlatforms.filter(isPlatformId)
+      ? body.selectedPlatforms.filter(
+          (p): p is PlatformId => typeof p === 'string' && isPlatformId(p)
+        )
       : [];
 
-    const safeLinkUrl =
+    const normalizedLinkInput =
       typeof body.linkUrl === 'string' && body.linkUrl.trim()
-        ? sanitizeExternalUrl(body.linkUrl)
+        ? normalizeExternalUrlInput(body.linkUrl)
         : '';
 
-    if (typeof body.linkUrl === 'string' && body.linkUrl.trim() && !safeLinkUrl) {
+    const safeLinkUrl = normalizedLinkInput
+      ? sanitizeExternalUrl(normalizedLinkInput)
+      : '';
+
+    if (normalizedLinkInput && !safeLinkUrl) {
       res.status(400).json({
         error: 'URL tautan eksternal harus berupa http:// atau https:// publik yang valid.',
       });
       return;
     }
 
-    const safeMediaUrl =
+    const normalizedMediaInput =
       typeof body.mediaUrl === 'string' && body.mediaUrl.trim()
-        ? sanitizeMediaOrExternalUrl(body.mediaUrl)
+        ? normalizeExternalUrlInput(body.mediaUrl)
         : '';
 
-    if (typeof body.mediaUrl === 'string' && body.mediaUrl.trim() && !safeMediaUrl) {
+    const safeMediaUrl = normalizedMediaInput
+      ? sanitizeMediaOrExternalUrl(normalizedMediaInput)
+      : '';
+
+    if (normalizedMediaInput && !safeMediaUrl) {
       res.status(400).json({ error: 'URL media tidak valid.' });
       return;
     }
@@ -747,7 +857,7 @@ async function startServer(): Promise<void> {
         typeof body.scheduledFor === 'string' && body.scheduledFor.trim()
           ? body.scheduledFor.trim()
           : null,
-      platformOverrides: body.platformOverrides ?? {},
+      platformOverrides: sanitizePlatformOverrides(body.platformOverrides),
     };
 
     const connectedAccounts = listPublicAccounts();
@@ -807,9 +917,9 @@ async function startServer(): Promise<void> {
 
     savePost(postRecord);
     res.json({ post: postRecord });
-  });
+  }));
 
-  app.post('/api/posts/:id/sync-missing', async (req, res) => {
+  app.post('/api/posts/:id/sync-missing', asyncHandler(async (req, res) => {
     const existing = getPostById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Postingan tidak ditemukan.' });
@@ -867,9 +977,9 @@ async function startServer(): Promise<void> {
 
     savePost(updated);
     res.json({ post: updated });
-  });
+  }));
 
-  app.post('/api/posts/:id/retry/:platform', async (req, res) => {
+  app.post('/api/posts/:id/retry/:platform', asyncHandler(async (req, res) => {
     const rawPlatform = req.params.platform;
     if (!isPlatformId(rawPlatform)) {
       res.status(400).json({ error: 'Platform tidak valid.' });
@@ -909,9 +1019,9 @@ async function startServer(): Promise<void> {
 
     savePost(updated);
     res.json({ post: updated });
-  });
+  }));
 
-  app.post('/api/posts/:id/publish-now', async (req, res) => {
+  app.post('/api/posts/:id/publish-now', asyncHandler(async (req, res) => {
     const existing = getPostById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Postingan tidak ditemukan.' });
@@ -951,7 +1061,7 @@ async function startServer(): Promise<void> {
 
     savePost(updated);
     res.json({ post: updated });
-  });
+  }));
 
   app.delete('/api/posts/:id', (req, res) => {
     const deleted = deletePostById(req.params.id);
@@ -965,6 +1075,50 @@ async function startServer(): Promise<void> {
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
   });
+
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: Request,
+      res: Response,
+      next: NextFunction
+    ): void => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const typedErr = err as {
+        status?: number;
+        statusCode?: number;
+        type?: string;
+        message?: string;
+      };
+      if (typedErr?.type === 'entity.too.large' || typedErr?.status === 413) {
+        res.status(413).json({
+          error:
+            'Ukuran data permintaan melebihi batas. Gunakan fitur Unggah Foto / Video (maks 1 GB).',
+        });
+        return;
+      }
+      if (typedErr?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+        res.status(400).json({
+          error: 'Format data permintaan JSON tidak valid.',
+        });
+        return;
+      }
+      const status =
+        typeof typedErr?.status === 'number' && typedErr.status >= 400
+          ? typedErr.status
+          : 500;
+      const msg =
+        status < 500 && typedErr?.message
+          ? typedErr.message
+          : 'Terjadi gangguan pada server saat memproses permintaan. Silakan coba lagi.';
+      console.error('SatukanPost API error:', err);
+      res.status(status).json({ error: msg });
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

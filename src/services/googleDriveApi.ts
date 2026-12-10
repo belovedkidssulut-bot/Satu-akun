@@ -1,4 +1,8 @@
-import type { DriveMediaLink } from '../shared/socialLogic';
+import {
+  formatHttpFailureMessage,
+  parseJsonTextSafe,
+  type DriveMediaLink,
+} from '../shared/socialLogic';
 
 export interface GoogleDriveProfile {
   displayName: string;
@@ -128,22 +132,31 @@ export async function importMediaFromGoogleDrive(
 }> {
   const res = await fetch('/api/drive/import', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
+      Accept: 'application/json',
       'Content-Type': 'application/json',
       'X-Requested-With': 'SatukanPost',
       Authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify({ fileId }),
   });
-  const data = (await res.json()) as {
+  const text = await res.text();
+  const data = parseJsonTextSafe(text) as {
     mediaUrl?: string;
     mediaType?: 'image' | 'video';
     byteSize?: number;
     driveMedia?: DriveMediaLink;
     error?: string;
-  };
-  if (!res.ok || !data.mediaUrl || !data.mediaType || !data.driveMedia) {
-    throw new Error(data.error || 'Gagal mengimpor media dari Google Drive.');
+  } | null;
+  if (!res.ok || !data?.mediaUrl || !data?.mediaType || !data?.driveMedia) {
+    throw new Error(
+      formatHttpFailureMessage(
+        res.status,
+        data,
+        'Gagal mengimpor media dari Google Drive.'
+      )
+    );
   }
   return {
     mediaUrl: data.mediaUrl,
@@ -160,19 +173,28 @@ export async function uploadLocalMediaToGoogleDrive(
 ): Promise<DriveMediaLink> {
   const res = await fetch('/api/drive/upload-local', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
+      Accept: 'application/json',
       'Content-Type': 'application/json',
       'X-Requested-With': 'SatukanPost',
       Authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify({ mediaUrl, fileName }),
   });
-  const data = (await res.json()) as {
+  const text = await res.text();
+  const data = parseJsonTextSafe(text) as {
     driveMedia?: DriveMediaLink;
     error?: string;
-  };
-  if (!res.ok || !data.driveMedia) {
-    throw new Error(data.error || 'Gagal menyimpan media ke Google Drive.');
+  } | null;
+  if (!res.ok || !data?.driveMedia) {
+    throw new Error(
+      formatHttpFailureMessage(
+        res.status,
+        data,
+        'Gagal menyimpan media ke Google Drive.'
+      )
+    );
   }
   return data.driveMedia;
 }

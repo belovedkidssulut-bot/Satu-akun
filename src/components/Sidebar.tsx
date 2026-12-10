@@ -1,7 +1,6 @@
 import { Link2, PenSquare, Share2, ShieldCheck, X } from 'lucide-react';
 import { useState } from 'react';
 import type { WorkspaceMetrics } from '../types/social';
-import { PWAInstallButton } from './PWAInstallButton';
 
 export type NavSection = 'studio' | 'accounts' | 'history' | 'oauth';
 
@@ -109,7 +108,6 @@ export function Sidebar({
       </nav>
 
       <div className="p-4 border-t border-slate-800/90 space-y-3">
-        <PWAInstallButton variant="sidebar" />
         <div className="flex items-center justify-between text-xs text-slate-400">
           <span>Koneksi aktif</span>
           <span className="font-mono font-medium text-white tabular-nums">

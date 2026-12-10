@@ -3,16 +3,22 @@ import assert from 'node:assert/strict';
 import {
   MAX_MEDIA_BYTES,
   PLATFORM_ORDER,
+  buildAutoFitOverrides,
   buildLinkedPostUrl,
   composePlatformPayload,
   computeWorkspaceMetrics,
   filterLinkedPosts,
   formatByteSize,
+  formatHttpFailureMessage,
   getMediaDeliveryLabel,
+  isRealOAuthCredentialValue,
+  normalizeExternalUrlInput,
   normalizeHandle,
   normalizeHashtags,
+  parseJsonTextSafe,
   resolvePublicMediaUrl,
   sanitizeExternalUrl,
+  sanitizePlatformOverrides,
   validateMediaUpload,
   validatePostForPlatforms,
   type ConnectedAccount,
@@ -236,4 +242,69 @@ test('getMediaDeliveryLabel produces accurate photo/video delivery status labels
   assert.equal(getMediaDeliveryLabel('video', 'failed', false), 'Video gagal dikirim');
   assert.equal(getMediaDeliveryLabel('none', 'published', false), 'Teks terkirim');
 });
+
+test('buildAutoFitOverrides shortens long text to fit X and Threads while keeping CTA link', () => {
+  const longText =
+    'Hari ini kami merilis koleksi produk terbaru yang dirancang khusus untuk para kreator video, fotografer, dan penulis konten di seluruh Indonesia agar bisa berkarya lebih cepat dan efisien setiap hari tanpa kendala teknis sama sekali. '.repeat(
+      3
+    );
+  const input: MasterPostInput = {
+    title: 'Rilis Produk',
+    caption: longText,
+    hashtags: '#kreator #indonesia',
+    linkUrl: 'https://satukanpost.id/rilis',
+    mediaUrl: '',
+    mediaType: 'none',
+    format: 'feed',
+    scheduledFor: null,
+  };
+
+  const overrides = buildAutoFitOverrides(input, ['youtube', 'x', 'threads', 'facebook']);
+  assert.equal(overrides.youtube, undefined);
+  assert.equal(overrides.facebook, undefined);
+  assert.ok(overrides.x && overrides.x.length <= 280);
+  assert.ok(overrides.x?.includes('https://satukanpost.id/rilis'));
+  assert.ok(overrides.threads && overrides.threads.length <= 500);
+});
+
+test('isRealOAuthCredentialValue rejects dummy placeholder secrets like 12345', () => {
+  assert.equal(isRealOAuthCredentialValue(''), false);
+  assert.equal(isRealOAuthCredentialValue('12345'), false);
+  assert.equal(isRealOAuthCredentialValue('MY_YOUTUBE_CLIENT_ID'), false);
+  assert.equal(isRealOAuthCredentialValue('placeholder_secret_123'), false);
+  assert.equal(isRealOAuthCredentialValue('649334202799-o9js31qksjmnvbadtglm07i1uftjejce.apps.googleusercontent.com'), true);
+  assert.equal(isRealOAuthCredentialValue('GOCSPX-realSecretValue9876'), true);
+});
+
+test('parseJsonTextSafe and formatHttpFailureMessage handle HTML or empty errors cleanly', () => {
+  assert.equal(parseJsonTextSafe(''), null);
+  assert.equal(parseJsonTextSafe('<!doctype html><html>502</html>'), null);
+  assert.deepEqual(parseJsonTextSafe('{"error":"Gagal validasi"}'), {
+    error: 'Gagal validasi',
+  });
+
+  assert.equal(
+    formatHttpFailureMessage(400, { error: 'Judul terlalu panjang' }),
+    'Judul terlalu panjang'
+  );
+  assert.match(formatHttpFailureMessage(502, null), /Server sedang memulai ulang/);
+  assert.match(formatHttpFailureMessage(413, null), /1 GB/);
+  assert.doesNotMatch(formatHttpFailureMessage(500, null), /Permintaan gagal/);
+});
+
+test('normalizeExternalUrlInput and sanitizePlatformOverrides sanitize inputs safely', () => {
+  assert.equal(normalizeExternalUrlInput('instagram.com/satukan'), 'https://instagram.com/satukan');
+  assert.equal(normalizeExternalUrlInput('https://youtube.com/@test'), 'https://youtube.com/@test');
+  assert.equal(normalizeExternalUrlInput('/api/media/a.jpg'), '/api/media/a.jpg');
+
+  const clean = sanitizePlatformOverrides({
+    x: 'Teks singkat X',
+    unknown: 'ignored',
+    threads: 123,
+  });
+  assert.deepEqual(clean, { x: 'Teks singkat X' });
+  assert.deepEqual(sanitizePlatformOverrides(null), {});
+});
+
+
 

@@ -6,6 +6,7 @@ import {
   PLATFORM_SPECS,
   buildLinkedPostUrl,
   buildProfileUrl,
+  isRealOAuthCredentialValue,
   normalizeHandle,
   resolvePublicMediaUrl,
   type ConnectedAccount,
@@ -24,10 +25,13 @@ export interface OAuthCredentials {
   clientSecret: string;
 }
 
-export function getAppBaseUrl(): string {
+export function getAppBaseUrl(requestOrigin?: string): string {
   const raw = process.env.APP_URL?.trim();
   if (raw && raw !== 'MY_APP_URL' && /^https?:\/\//i.test(raw)) {
     return raw.replace(/\/+$/, '');
+  }
+  if (requestOrigin && /^https?:\/\//i.test(requestOrigin)) {
+    return requestOrigin.replace(/\/+$/, '');
   }
   return 'http://localhost:3000';
 }
@@ -38,17 +42,22 @@ export function getPlatformOAuthCredentials(
   const [idKey, secretKey] = PLATFORM_SPECS[platform].oauthEnvKeys;
   const clientId = process.env[idKey]?.trim();
   const clientSecret = process.env[secretKey]?.trim();
-  if (!clientId || !clientSecret) {
+  if (
+    !clientId ||
+    !clientSecret ||
+    !isRealOAuthCredentialValue(clientId) ||
+    !isRealOAuthCredentialValue(clientSecret)
+  ) {
     return null;
   }
   return { clientId, clientSecret };
 }
 
-export function getCallbackUrl(platform: PlatformId): string {
-  return `${getAppBaseUrl()}/auth/callback/${platform}`;
+export function getCallbackUrl(platform: PlatformId, requestOrigin?: string): string {
+  return `${getAppBaseUrl(requestOrigin)}/auth/callback/${platform}`;
 }
 
-export function getAllPlatformOAuthStatuses(): Record<
+export function getAllPlatformOAuthStatuses(requestOrigin?: string): Record<
   PlatformId,
   {
     platform: PlatformId;
@@ -75,14 +84,17 @@ export function getAllPlatformOAuthStatuses(): Record<
       platform,
       configured: getPlatformOAuthCredentials(platform) !== null,
       requiredEnvVars: spec.oauthEnvKeys,
-      callbackUrl: getCallbackUrl(platform),
+      callbackUrl: getCallbackUrl(platform, requestOrigin),
       developerPortalUrl: spec.developerPortalUrl,
     };
   }
   return result;
 }
 
-export function buildPlatformAuthorizationUrl(platform: PlatformId): {
+export function buildPlatformAuthorizationUrl(
+  platform: PlatformId,
+  requestOrigin?: string
+): {
   configured: boolean;
   url: string | null;
   redirectUri: string;
@@ -90,7 +102,7 @@ export function buildPlatformAuthorizationUrl(platform: PlatformId): {
   developerPortalUrl: string;
 } {
   const spec = PLATFORM_SPECS[platform];
-  const redirectUri = getCallbackUrl(platform);
+  const redirectUri = getCallbackUrl(platform, requestOrigin);
   const creds = getPlatformOAuthCredentials(platform);
 
   if (!creds) {
@@ -214,13 +226,14 @@ export function buildPlatformAuthorizationUrl(platform: PlatformId): {
 export async function exchangePlatformOAuthCode(
   platform: PlatformId,
   code: string,
-  codeVerifier: string
+  codeVerifier: string,
+  requestOrigin?: string
 ): Promise<StoredAccountRecord> {
   const creds = getPlatformOAuthCredentials(platform);
   if (!creds) {
     throw new Error(`Kredensial OAuth untuk ${PLATFORM_SPECS[platform].name} belum diatur.`);
   }
-  const redirectUri = getCallbackUrl(platform);
+  const redirectUri = getCallbackUrl(platform, requestOrigin);
   const now = new Date().toISOString();
 
   let tokens: StoredTokenBundle;

@@ -3,10 +3,10 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Globe,
   Lock,
   RefreshCw,
   ShieldCheck,
-  Smartphone,
 } from 'lucide-react';
 import { useState } from 'react';
 import {
@@ -19,8 +19,6 @@ import type { GoogleDriveState } from '../hooks/useGoogleDrive';
 import type { PlatformOAuthConfigStatus } from '../types/social';
 import { apiRequest } from '../utils/api';
 import { PlatformIcon } from './PlatformIcon';
-import { PWAInstallButton } from './PWAInstallButton';
-import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface OAuthGuideViewProps {
   appUrl: string;
@@ -32,7 +30,6 @@ interface OAuthGuideViewProps {
 
 interface DiagnosticResult {
   serverOk: boolean;
-  swReady: boolean;
   connectedCount: number;
   checkedAt: string;
 }
@@ -47,7 +44,6 @@ export function OAuthGuideView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [diagnostic, setDiagnostic] = useState<DiagnosticResult | null>(null);
-  const { isInstalled } = usePWAInstall();
 
   const handleCopy = async (key: string, value: string) => {
     try {
@@ -63,14 +59,8 @@ export function OAuthGuideView({
     setChecking(true);
     try {
       const health = await apiRequest<{ ok: boolean }>('/api/health');
-      let swReady = false;
-      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        swReady = regs.length > 0 || Boolean(navigator.serviceWorker.controller);
-      }
       setDiagnostic({
         serverOk: Boolean(health.ok),
-        swReady,
         connectedCount: accounts.length,
         checkedAt: new Intl.DateTimeFormat('id-ID', {
           timeStyle: 'medium',
@@ -79,7 +69,6 @@ export function OAuthGuideView({
     } catch {
       setDiagnostic({
         serverOk: false,
-        swReady: false,
         connectedCount: accounts.length,
         checkedAt: new Intl.DateTimeFormat('id-ID', {
           timeStyle: 'medium',
@@ -95,30 +84,24 @@ export function OAuthGuideView({
       <section className="bg-[#0B0F17] text-white border border-slate-800 rounded-2xl sm:rounded-xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1.5 max-w-2xl">
           <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
-            <Smartphone className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
-            <span>MODE APLIKASI HP (PWA)</span>
+            <Globe className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
+            <span>APLIKASI WEB TERPADU</span>
             <span aria-hidden="true">·</span>
             <span className="text-emerald-400">Gratis 100% Tanpa Biaya</span>
           </div>
           <h2 className="font-display text-lg font-bold text-white">
-            {isInstalled
-              ? 'Aplikasi SatukanPost Berjalan di Layar Utama HP'
-              : 'Pasang SatukanPost Sebagai Aplikasi di HP Anda'}
+            SatukanPost Berjalan Langsung di Browser Desktop &amp; HP
           </h2>
           <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Satu aplikasi terpadu untuk memposting teks, foto, dan video ke YouTube, Instagram, TikTok, Threads, X, dan Facebook sekaligus—tanpa biaya langganan, tanpa iklan, dan aman.
+            Satu aplikasi web terpadu untuk memposting teks, foto, dan video hingga 1 GB ke YouTube, Instagram, TikTok, Threads, X, dan Facebook sekaligus—langsung dari browser tanpa perlu instalasi.
           </p>
         </div>
 
         <div className="shrink-0">
-          {isInstalled ? (
-            <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 text-xs font-semibold text-emerald-400">
-              <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-              <span>Terpasang di HP</span>
-            </span>
-          ) : (
-            <PWAInstallButton variant="card" />
-          )}
+          <span className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 text-xs font-semibold text-emerald-400">
+            <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+            <span>Siap di Browser</span>
+          </span>
         </div>
       </section>
 
@@ -129,7 +112,7 @@ export function OAuthGuideView({
               Kesiapan Sistem & Perlindungan Keamanan
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Periksa seluruh komponen backend, penyimpanan media, layanan offline HP, dan koneksi 6 platform.
+              Periksa seluruh komponen backend, penyimpanan media hingga 1 GB, Google Drive, dan koneksi 6 platform.
             </p>
           </div>
           <button
@@ -153,7 +136,7 @@ export function OAuthGuideView({
               <span>Token Tersimpan di Server</span>
             </div>
             <p className="text-slate-600 leading-relaxed">
-              Kredensial dan token OAuth hanya disimpan di server dan tidak pernah dikirim ke browser HP.
+              Kredensial dan token OAuth hanya disimpan di server dan tidak pernah dikirim ke browser pengguna.
             </p>
           </div>
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
@@ -195,10 +178,8 @@ export function OAuthGuideView({
                 </strong>
               </span>
               <span>
-                Mode Aplikasi HP (SW):{' '}
-                <strong className="text-slate-900">
-                  {diagnostic.swReady ? 'Aktif' : 'Siap di Produksi'}
-                </strong>
+                Mode Akses:{' '}
+                <strong className="text-slate-900">Aplikasi Web</strong>
               </span>
               <span className="tabular-nums">
                 Akun Terhubung:{' '}
