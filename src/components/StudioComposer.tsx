@@ -31,6 +31,7 @@ import {
   buildAutoFitOverrides,
   buildTemplateTimelineSummary,
   composePlatformPayload,
+  findMissingLoginPlatforms,
   formatByteSize,
   getMediaDeliveryLabel,
   normalizeExternalUrlInput,
@@ -57,13 +58,24 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import { PlatformIcon } from './PlatformIcon';
 import { PlatformPreviewFrame } from './PlatformPreviewFrame';
 
+export interface PreloadedTemplateVideo {
+  templateId: string;
+  mediaUrl: string;
+  fileName: string;
+  byteSize: number;
+  durationSec: number;
+}
+
 interface StudioComposerProps {
   accounts: ConnectedAccount[];
   templates: VideoTemplateConfig[];
   activeTemplateId: string;
   isOnline?: boolean;
   drive: GoogleDriveState;
+  preloadedVideo?: PreloadedTemplateVideo | null;
+  onConsumePreloadedVideo?: () => void;
   onOpenConnectModal: (platform: PlatformId) => void;
+  onOpenBatchLogin: () => void;
   onConnectAllSandbox: () => Promise<void>;
   onPostPublished: (post: CrossPostRecord) => void;
   onSelectActiveTemplate: (templateId: string) => Promise<void>;
@@ -119,7 +131,10 @@ export function StudioComposer({
   activeTemplateId,
   isOnline = true,
   drive,
+  preloadedVideo,
+  onConsumePreloadedVideo,
   onOpenConnectModal,
+  onOpenBatchLogin,
   onConnectAllSandbox,
   onPostPublished,
   onSelectActiveTemplate,
@@ -214,6 +229,24 @@ export function StudioComposer({
     });
   }, [accounts]);
 
+  useEffect(() => {
+    if (!preloadedVideo) return;
+    setFormError(null);
+    setMediaUrl(preloadedVideo.mediaUrl);
+    setMediaType('video');
+    setMediaUrlInput(preloadedVideo.mediaUrl);
+    setMediaFileInfo({
+      name: preloadedVideo.fileName,
+      byteSize: preloadedVideo.byteSize,
+    });
+    setRawMainVideo(null);
+    setFormat('short_video');
+    setTemplateNotice(
+      `Video gabungan (${preloadedVideo.durationSec.toFixed(1)} dtk) dari editor template siap diposting ke semua akun yang sudah login.`
+    );
+    onConsumePreloadedVideo?.();
+  }, [preloadedVideo, onConsumePreloadedVideo]);
+
   const masterInput: MasterPostInput = useMemo(
     () => ({
       title,
@@ -265,7 +298,8 @@ export function StudioComposer({
     setSelectedPlatforms([]);
   };
 
-  const allSixConnected = accounts.length === PLATFORM_ORDER.length;
+  const missingLogins = findMissingLoginPlatforms(accounts);
+  const allSixConnected = missingLogins.length === 0;
   const allSixSelected =
     allSixConnected &&
     PLATFORM_ORDER.every((p) => selectedPlatforms.includes(p));
@@ -276,7 +310,8 @@ export function StudioComposer({
       return;
     }
     if (!allSixConnected) {
-      await onConnectAllSandbox();
+      onOpenBatchLogin();
+      return;
     }
     setSelectedPlatforms([...PLATFORM_ORDER]);
   };
@@ -357,6 +392,8 @@ export function StudioComposer({
           introMediaUrl: tpl.introClip?.mediaUrl || '',
           mainMediaUrl: targetMainVideoUrl,
           outroMediaUrl: tpl.outroClip?.mediaUrl || '',
+          overlayImageUrl: tpl.overlayImage?.mediaUrl || '',
+          overlayPosition: tpl.overlayImage?.position || 'top-left',
           aspectRatio: tpl.aspectRatio,
           watermarkHandle: tpl.brandHandle,
           watermarkPosition: tpl.watermarkPosition,
@@ -464,11 +501,12 @@ export function StudioComposer({
     setTemplateNotice(null);
     setTemplateSlotUploading(slot);
     try {
-      const uploaded = await uploadMediaFileChunked(file, { onlyVideo: true });
+      const uploaded = await uploadMediaFileChunked(file, { onlyVideo: false });
       const clip: VideoClipSlot = {
         mediaUrl: uploaded.mediaUrl,
         fileName: uploaded.fileName,
         byteSize: uploaded.byteSize,
+        mediaType: uploaded.mediaType,
       };
       const updated = {
         ...activeTemplate,
@@ -753,7 +791,13 @@ export function StudioComposer({
         selectedPlatforms={selectedPlatforms}
         publishing={publishing}
         onTogglePlatform={togglePlatform}
-        onConnectAllSandbox={onConnectAllSandbox}
+        onConnectAllSandbox={async () => {
+          if (allSixConnected) {
+            await onConnectAllSandbox();
+          } else {
+            onOpenBatchLogin();
+          }
+        }}
         onSelectAll={selectAllConnected}
         onOpenAccountsHub={onOpenAccountsHub}
         connectingAll={connectingAll}
@@ -1314,18 +1358,18 @@ export function StudioComposer({
                     <input
                       ref={introSlotInputRef}
                       type="file"
-                      accept="video/mp4,video/webm,video/quicktime"
+                      accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
                       onChange={(e) => void handleUploadTemplateClip('intro', e)}
                       className="hidden"
-                      aria-label="Unggah video pembuka template"
+                      aria-label="Unggah gambar atau video pembuka template"
                     />
                     <input
                       ref={outroSlotInputRef}
                       type="file"
-                      accept="video/mp4,video/webm,video/quicktime"
+                      accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
                       onChange={(e) => void handleUploadTemplateClip('outro', e)}
                       className="hidden"
-                      aria-label="Unggah video penutup akhir template"
+                      aria-label="Unggah gambar atau video penutup akhir template"
                     />
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
@@ -1472,6 +1516,9 @@ export function StudioComposer({
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <span className="text-[11px] text-slate-500 tabular-nums">
                             {summary.readyClipsCount}/3 segmen siap · Watermark {activeTemplate.brandHandle}
+                            {activeTemplate.overlayImage
+                              ? ` · Gambar tempel: ${activeTemplate.overlayImage.fileName}`
+                              : ''}
                           </span>
                           <div className="flex flex-wrap items-center gap-2">
                             {isShowingMerged && (

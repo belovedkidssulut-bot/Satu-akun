@@ -7,7 +7,9 @@ import {
   DEFAULT_TEMPLATE_HANDLE,
   VIDEO_TEMPLATE_THEMES,
   getTemplateResolution,
+  isTemplateOverlayPosition,
   normalizeTemplateHandle,
+  type TemplateOverlayPosition,
   type VideoTemplateAspectRatio,
   type VideoTemplateTheme,
   type VideoWatermarkPosition,
@@ -18,6 +20,8 @@ const execFileAsync = promisify(execFile);
 
 const NOTO_BOLD_FONT = '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf';
 const NOTO_REG_FONT = '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf';
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
 
 function resolveFontOption(): string {
   if (fs.existsSync(NOTO_BOLD_FONT)) {
@@ -47,21 +51,47 @@ export interface ProbedVideoMeta {
   height: number;
 }
 
-export function resolveLocalMediaFilePath(mediaUrl: string): string | null {
+export function resolveLocalAssetFilePath(
+  mediaUrl: string,
+  options?: { allowImages?: boolean }
+): { filePath: string; mediaKind: 'image' | 'video' } | null {
   const trimmed = mediaUrl.trim();
-  if (!trimmed.startsWith('/api/media/')) {
-    return null;
+  const allowImages = options?.allowImages ?? true;
+
+  if (trimmed.startsWith('/api/media/')) {
+    const filename = trimmed.slice('/api/media/'.length);
+    const isVideo = /^[0-9a-f-]+\.(mp4|webm|mov)$/i.test(filename);
+    const isImage = allowImages && /^[0-9a-f-]+\.(png|jpe?g|webp|gif)$/i.test(filename);
+    if (!isVideo && !isImage) {
+      return null;
+    }
+    const uploadsDir = getUploadsDir();
+    const resolved = path.resolve(uploadsDir, filename);
+    if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+      return null;
+    }
+    return { filePath: resolved, mediaKind: isImage ? 'image' : 'video' };
   }
-  const filename = trimmed.slice('/api/media/'.length);
-  if (!/^[0-9a-f-]+\.(mp4|webm|mov)$/i.test(filename)) {
-    return null;
+
+  if (allowImages && trimmed.startsWith('/src/assets/images/')) {
+    const filename = trimmed.slice('/src/assets/images/'.length);
+    if (!/^[a-z0-9_.-]+\.(png|jpe?g|webp|gif)$/i.test(filename)) {
+      return null;
+    }
+    const assetsDir = path.resolve(process.cwd(), 'src', 'assets', 'images');
+    const resolved = path.resolve(assetsDir, filename);
+    if (!resolved.startsWith(assetsDir + path.sep) || !fs.existsSync(resolved)) {
+      return null;
+    }
+    return { filePath: resolved, mediaKind: 'image' };
   }
-  const uploadsDir = getUploadsDir();
-  const resolved = path.resolve(uploadsDir, filename);
-  if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
-    return null;
-  }
-  return resolved;
+
+  return null;
+}
+
+export function resolveLocalMediaFilePath(mediaUrl: string): string | null {
+  const resolved = resolveLocalAssetFilePath(mediaUrl, { allowImages: false });
+  return resolved?.mediaKind === 'video' ? resolved.filePath : null;
 }
 
 export async function probeVideoInfo(filePath: string): Promise<ProbedVideoMeta> {
@@ -113,6 +143,7 @@ export async function renderBrandedBumperVideo(args: {
   fileName: string;
   byteSize: number;
   durationSec: number;
+  mediaType: 'video';
 }> {
   const { kind, theme, aspectRatio } = args;
   const handle = normalizeTemplateHandle(args.handle || DEFAULT_TEMPLATE_HANDLE);
@@ -195,6 +226,7 @@ export async function renderBrandedBumperVideo(args: {
     fileName: `${cleanHandleSlug}-${kind}-${aspectRatio.replace(':', 'x')}.mp4`,
     byteSize: stat.size,
     durationSec,
+    mediaType: 'video',
   };
 }
 
@@ -202,6 +234,8 @@ export async function composeTemplateVideo(args: {
   introMediaUrl?: string;
   mainMediaUrl?: string;
   outroMediaUrl?: string;
+  overlayImageUrl?: string;
+  overlayPosition?: TemplateOverlayPosition;
   aspectRatio: VideoTemplateAspectRatio;
   watermarkHandle: string;
   watermarkPosition: VideoWatermarkPosition;
@@ -211,36 +245,65 @@ export async function composeTemplateVideo(args: {
   byteSize: number;
   durationSec: number;
   segmentsUsed: Array<'intro' | 'main' | 'outro'>;
+  appliedOverlayImage: boolean;
 }> {
   const orderedInputs: Array<{
     stage: 'intro' | 'main' | 'outro';
     filePath: string;
+    mediaKind: 'image' | 'video';
   }> = [];
 
-  const stageCandidates: Array<{ stage: 'intro' | 'main' | 'outro'; url?: string }> = [
-    { stage: 'intro', url: args.introMediaUrl },
-    { stage: 'main', url: args.mainMediaUrl },
-    { stage: 'outro', url: args.outroMediaUrl },
+  const stageCandidates: Array<{
+    stage: 'intro' | 'main' | 'outro';
+    url?: string;
+    allowImages: boolean;
+  }> = [
+    { stage: 'intro', url: args.introMediaUrl, allowImages: true },
+    { stage: 'main', url: args.mainMediaUrl, allowImages: true },
+    { stage: 'outro', url: args.outroMediaUrl, allowImages: true },
   ];
 
   for (const item of stageCandidates) {
     const cleanUrl = (item.url ?? '').trim();
     if (!cleanUrl) continue;
-    const localPath = resolveLocalMediaFilePath(cleanUrl);
-    if (!localPath) {
+    const resolved = resolveLocalAssetFilePath(cleanUrl, {
+      allowImages: item.allowImages,
+    });
+    if (!resolved) {
       throw new Error(
-        `Video ${item.stage === 'intro' ? 'pembuka' : item.stage === 'outro' ? 'penutup' : 'utama'} harus berasal dari berkas video yang diunggah ke SatukanPost (MP4/WEBM/MOV).`
+        `Media ${item.stage === 'intro' ? 'pembuka' : item.stage === 'outro' ? 'penutup' : 'utama'} harus berasal dari berkas gambar (PNG/JPG/WEBP/GIF) atau video (MP4/WEBM/MOV) yang diunggah ke SatukanPost.`
       );
     }
-    orderedInputs.push({ stage: item.stage, filePath: localPath });
+    orderedInputs.push({
+      stage: item.stage,
+      filePath: resolved.filePath,
+      mediaKind: resolved.mediaKind,
+    });
   }
 
   if (orderedInputs.length === 0) {
-    throw new Error('Unggah minimal video utama, pembuka, atau penutup sebelum menggabungkan.');
+    throw new Error('Unggah minimal video utama, gambar/video pembuka, atau penutup sebelum menggabungkan.');
+  }
+
+  let resolvedOverlay: { filePath: string; mediaKind: 'image' | 'video' } | null = null;
+  const cleanOverlayUrl = (args.overlayImageUrl ?? '').trim();
+  if (cleanOverlayUrl) {
+    const candidate = resolveLocalAssetFilePath(cleanOverlayUrl, { allowImages: true });
+    if (!candidate || candidate.mediaKind !== 'image' || !IMAGE_EXT_RE.test(candidate.filePath)) {
+      throw new Error(
+        'Gambar tempel/logo template harus berupa berkas foto (PNG, JPG, WEBP, GIF) yang diunggah atau berasal dari studio.'
+      );
+    }
+    resolvedOverlay = candidate;
   }
 
   const probedList = await Promise.all(
-    orderedInputs.map((item) => probeVideoInfo(item.filePath))
+    orderedInputs.map(async (item) => {
+      if (item.mediaKind === 'image' && !VIDEO_EXT_RE.test(item.filePath)) {
+        return { durationSec: 3, hasAudio: false, width: 720, height: 720 };
+      }
+      return probeVideoInfo(item.filePath);
+    })
   );
 
   const { width, height } = getTemplateResolution(args.aspectRatio);
@@ -250,16 +313,29 @@ export async function composeTemplateVideo(args: {
 
   let nextInputIdx = 0;
   for (let i = 0; i < orderedInputs.length; i += 1) {
-    const videoInputIdx = nextInputIdx;
-    ffmpegArgs.push('-i', orderedInputs[i].filePath);
-    nextInputIdx += 1;
-
+    const item = orderedInputs[i];
     const meta = probedList[i];
-    filterParts.push(
-      `[${videoInputIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p,setsar=1[v${i}]`
-    );
+    const videoInputIdx = nextInputIdx;
 
-    if (meta.hasAudio) {
+    if (item.mediaKind === 'image') {
+      const imageDur = Math.max(2, Math.min(8, Number(meta.durationSec.toFixed(2)) || 3));
+      const fadeOutStart = Math.max(0.4, imageDur - 0.35).toFixed(2);
+      ffmpegArgs.push('-loop', '1', '-t', String(imageDur), '-i', item.filePath);
+      nextInputIdx += 1;
+
+      filterParts.push(
+        `[${videoInputIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p,setsar=1,fade=t=in:st=0:d=0.35,fade=t=out:st=${fadeOutStart}:d=0.35[v${i}]`
+      );
+    } else {
+      ffmpegArgs.push('-i', item.filePath);
+      nextInputIdx += 1;
+
+      filterParts.push(
+        `[${videoInputIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p,setsar=1[v${i}]`
+      );
+    }
+
+    if (meta.hasAudio && item.mediaKind === 'video') {
       filterParts.push(
         `[${videoInputIdx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
       );
@@ -287,8 +363,38 @@ export async function composeTemplateVideo(args: {
     `${concatPairs.join('')}concat=n=${orderedInputs.length}:v=1:a=1[vcat][acat]`
   );
 
+  let currentVideoLabel = '[vcat]';
+
+  if (resolvedOverlay) {
+    const overlayInputIdx = nextInputIdx;
+    ffmpegArgs.push('-i', resolvedOverlay.filePath);
+    nextInputIdx += 1;
+
+    const pos: TemplateOverlayPosition =
+      args.overlayPosition && isTemplateOverlayPosition(args.overlayPosition)
+        ? args.overlayPosition
+        : 'top-left';
+    const overlayW =
+      pos === 'center' ? Math.round(width * 0.34) : Math.round(width * 0.22);
+    const overlayCoords =
+      pos === 'top-right'
+        ? 'W-w-28:28'
+        : pos === 'bottom-left'
+          ? '28:H-h-28'
+          : pos === 'bottom-right'
+            ? 'W-w-28:H-h-28'
+            : pos === 'center'
+              ? '(W-w)/2:(H-h)/2'
+              : '28:28';
+
+    filterParts.push(
+      `[${overlayInputIdx}:v]scale=${overlayW}:-1,format=rgba[ovimg]`,
+      `${currentVideoLabel}[ovimg]overlay=${overlayCoords}:eof_action=repeat[vimg]`
+    );
+    currentVideoLabel = '[vimg]';
+  }
+
   const handle = normalizeTemplateHandle(args.watermarkHandle || DEFAULT_TEMPLATE_HANDLE);
-  let videoOutLabel = '[vcat]';
 
   if (args.watermarkPosition !== 'none' && handle) {
     const fontOpt = resolveFontOption();
@@ -300,9 +406,9 @@ export async function composeTemplateVideo(args: {
           ? 'x=28:y=h-th-28'
           : 'x=w-tw-28:y=h-th-28';
     filterParts.push(
-      `[vcat]drawtext=${fontOpt}text='${safeHandle}':fontcolor=white@0.95:fontsize=26:box=1:boxcolor=black@0.55:boxborderw=10:${coords}[vfinal]`
+      `${currentVideoLabel}drawtext=${fontOpt}text='${safeHandle}':fontcolor=white@0.95:fontsize=26:box=1:boxcolor=black@0.55:boxborderw=10:${coords}[vfinal]`
     );
-    videoOutLabel = '[vfinal]';
+    currentVideoLabel = '[vfinal]';
   }
 
   const safeFilename = `${crypto.randomUUID()}.mp4`;
@@ -313,7 +419,7 @@ export async function composeTemplateVideo(args: {
     '-filter_complex',
     filterParts.join(';'),
     '-map',
-    videoOutLabel,
+    currentVideoLabel,
     '-map',
     '[acat]',
     '-c:v',
@@ -350,5 +456,6 @@ export async function composeTemplateVideo(args: {
     byteSize: stat.size,
     durationSec: outMeta.durationSec,
     segmentsUsed: orderedInputs.map((o) => o.stage),
+    appliedOverlayImage: Boolean(resolvedOverlay),
   };
 }

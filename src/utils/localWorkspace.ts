@@ -8,7 +8,10 @@ import {
   composePlatformPayload,
   computeWorkspaceMetrics,
   createDefaultVideoTemplates,
+  findMissingLoginPlatforms,
+  isAccountLoggedIn,
   isPlatformId,
+  isTemplateOverlayPosition,
   isVideoTemplateAspectRatio,
   isVideoTemplateTheme,
   isVideoWatermarkPosition,
@@ -20,6 +23,7 @@ import {
   resolveAccountProfileUrl,
   sanitizeExternalUrl,
   sanitizePlatformOverrides,
+  validateAccountLoginInput,
   validatePostForPlatforms,
   validateVideoTemplate,
   type ConnectedAccount,
@@ -65,22 +69,7 @@ export function createSeedWorkspaceState(
   appUrl = buildClientOrigin()
 ): WorkspaceStateResponse {
   const now = new Date().toISOString();
-  const accounts: ConnectedAccount[] = PLATFORM_ORDER.map((platform) => {
-    const spec = PLATFORM_SPECS[platform];
-    return {
-      id: `acc_${platform}_local`,
-      platform,
-      handle: spec.defaultSandboxHandle,
-      displayName: spec.defaultSandboxName,
-      profileUrl: buildProfileUrl(platform, spec.defaultSandboxHandle),
-      connectionMode: 'sandbox',
-      autoSelectByDefault: true,
-      connectedAt: now,
-      lastSyncedAt: now,
-      scopes: [...spec.scopes],
-    };
-  });
-
+  const accounts: ConnectedAccount[] = [];
   const templates = createDefaultVideoTemplates();
   const posts: CrossPostRecord[] = [];
 
@@ -108,7 +97,9 @@ export function normalizeWorkspaceState(
     return fallback;
   }
 
-  const accounts = Array.isArray(raw.accounts) ? raw.accounts : fallback.accounts;
+  const accounts = Array.isArray(raw.accounts)
+    ? raw.accounts.filter((a) => isAccountLoggedIn(a))
+    : [];
   const posts = Array.isArray(raw.posts) ? raw.posts : [];
   const templates =
     Array.isArray(raw.templates) && raw.templates.length > 0
@@ -274,104 +265,25 @@ export function executeLocalApiFallback<T>(
     return ws as unknown as T;
   }
 
-  if (cleanUrl === '/api/accounts/link-bundle' && upperMethod === 'POST') {
-    const addresses = (
-      body.addresses && typeof body.addresses === 'object' ? body.addresses : {}
-    ) as Partial<Record<PlatformId, string>>;
-    const masterName =
-      typeof body.masterName === 'string' ? body.masterName.trim() : '';
-
-    const parsed = parseAndLinkSocialAddresses(addresses, { masterName });
-    if (!parsed.valid) {
-      throw new Error(parsed.firstError);
-    }
-
-    const existingMap = new Map(ws.accounts.map((a) => [a.platform, a]));
-    const nextAccounts: ConnectedAccount[] = parsed.items.map((item) => {
-      const prev = existingMap.get(item.platform);
-      const spec = PLATFORM_SPECS[item.platform];
-      return {
-        id: prev?.id ?? makeLocalId(`acc_${item.platform}`),
-        platform: item.platform,
-        handle: item.handle,
-        displayName: item.displayName,
-        profileUrl: item.profileUrl,
-        connectionMode: prev?.connectionMode === 'oauth' ? 'oauth' : 'sandbox',
-        autoSelectByDefault: true,
-        connectedAt: prev?.connectedAt ?? now,
-        lastSyncedAt: now,
-        scopes: prev?.scopes ?? [...spec.scopes],
-      };
-    });
-
-    const unifiedHub: UnifiedSocialHub = {
-      masterName: parsed.masterName,
-      slug: parsed.slug,
-      updatedAt: now,
-    };
-
-    writeLocalWorkspace({
-      ...ws,
-      accounts: nextAccounts,
-      unifiedHub,
-    });
-
-    return { accounts: nextAccounts, unifiedHub } as unknown as T;
-  }
-
-  if (cleanUrl === '/api/accounts/connect-all-sandbox' && upperMethod === 'POST') {
-    const brandHandle =
-      typeof body.brandHandle === 'string' ? body.brandHandle.trim() : '';
-    const brandName =
-      typeof body.brandName === 'string' ? body.brandName.trim() : '';
-    const overwrite = Boolean(body.overwrite);
-    const existingMap = new Map(ws.accounts.map((a) => [a.platform, a]));
-
-    const nextAccounts: ConnectedAccount[] = PLATFORM_ORDER.map((platform) => {
-      const existing = existingMap.get(platform);
-      if (existing && (!overwrite || existing.connectionMode === 'oauth')) {
-        return existing;
-      }
-      const spec = PLATFORM_SPECS[platform];
-      const nextHandle = brandHandle
-        ? normalizeHandle(platform, brandHandle)
-        : existing?.handle || spec.defaultSandboxHandle;
-      const nextName = brandName || existing?.displayName || spec.defaultSandboxName;
-      return {
-        id: existing?.id ?? makeLocalId(`acc_${platform}`),
-        platform,
-        handle: nextHandle,
-        displayName: nextName,
-        profileUrl: buildProfileUrl(platform, nextHandle),
-        connectionMode: 'sandbox',
-        autoSelectByDefault: existing && !overwrite ? existing.autoSelectByDefault : true,
-        connectedAt: existing?.connectedAt ?? now,
-        lastSyncedAt: now,
-        scopes: [...spec.scopes],
-      };
-    });
-
-    const unifiedHub: UnifiedSocialHub = {
-      masterName: brandName || ws.unifiedHub?.masterName || 'Higayon Studio',
-      slug: buildUnifiedHubSlug(
-        brandName || 'Higayon Studio',
-        brandHandle || nextAccounts[0]?.handle
-      ),
-      updatedAt: now,
-    };
-
-    writeLocalWorkspace({ ...ws, accounts: nextAccounts, unifiedHub });
-    return { accounts: nextAccounts, unifiedHub } as unknown as T;
-  }
-
-  if (cleanUrl === '/api/accounts/connect-sandbox' && upperMethod === 'POST') {
+  if (cleanUrl === '/api/accounts/login' && upperMethod === 'POST') {
     const platform = typeof body.platform === 'string' ? body.platform : '';
     if (!isPlatformId(platform)) {
       throw new Error('Platform tidak valid.');
     }
+    const loginCheck = validateAccountLoginInput({
+      loginIdentifier: typeof body.loginIdentifier === 'string' ? body.loginIdentifier : '',
+      password: typeof body.password === 'string' ? body.password : '',
+    });
+    if (!loginCheck.valid) {
+      throw new Error(loginCheck.error);
+    }
+
     const rawHandle = typeof body.handle === 'string' ? body.handle.trim() : '';
     const rawName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
-    const handle = normalizeHandle(platform, rawHandle || rawName);
+    const handle = normalizeHandle(
+      platform,
+      rawHandle || loginCheck.loginIdentifier.split('@')[0] || PLATFORM_SPECS[platform].defaultSandboxHandle
+    );
     const resolved = resolveAccountProfileUrl(
       platform,
       handle,
@@ -393,6 +305,255 @@ export function executeLocalApiFallback<T>(
       connectedAt: existing?.connectedAt ?? now,
       lastSyncedAt: now,
       scopes: [...spec.scopes],
+      authVerified: true,
+      loginIdentifier: loginCheck.loginIdentifier,
+      loggedInAt: now,
+    };
+    const nextAccounts = existing
+      ? ws.accounts.map((a) => (a.platform === platform ? saved : a))
+      : [...ws.accounts, saved];
+    writeLocalWorkspace({ ...ws, accounts: nextAccounts });
+    return { account: saved } as unknown as T;
+  }
+
+  if (cleanUrl === '/api/accounts/login-all' && upperMethod === 'POST') {
+    const loginCheck = validateAccountLoginInput({
+      loginIdentifier: typeof body.loginIdentifier === 'string' ? body.loginIdentifier : '',
+      password: typeof body.password === 'string' ? body.password : '',
+    });
+    if (!loginCheck.valid) {
+      throw new Error(loginCheck.error);
+    }
+
+    const brandHandle = typeof body.brandHandle === 'string' ? body.brandHandle.trim() : '';
+    const masterName = typeof body.masterName === 'string' ? body.masterName.trim() : '';
+    const customAddresses =
+      body.addresses && typeof body.addresses === 'object'
+        ? (body.addresses as Partial<Record<PlatformId, string>>)
+        : null;
+
+    let bundleMap: Map<PlatformId, { handle: string; displayName: string; profileUrl: string }> | null =
+      null;
+    let bundleMeta: { masterName: string; slug: string } | null = null;
+    if (customAddresses && PLATFORM_ORDER.every((p) => Boolean(customAddresses[p]?.trim()))) {
+      const parsed = parseAndLinkSocialAddresses(customAddresses, { masterName });
+      if (!parsed.valid) throw new Error(parsed.firstError);
+      bundleMap = new Map(parsed.items.map((item) => [item.platform, item]));
+      bundleMeta = { masterName: parsed.masterName, slug: parsed.slug };
+    }
+
+    const existingMap = new Map(ws.accounts.map((a) => [a.platform, a]));
+    const nextAccounts: ConnectedAccount[] = PLATFORM_ORDER.map((platform) => {
+      const existing = existingMap.get(platform);
+      if (existing && existing.connectionMode === 'oauth' && isAccountLoggedIn(existing)) {
+        return existing;
+      }
+      const spec = PLATFORM_SPECS[platform];
+      const item = bundleMap?.get(platform);
+      const nextHandle =
+        item?.handle ||
+        (brandHandle
+          ? normalizeHandle(platform, brandHandle)
+          : existing?.handle || spec.defaultSandboxHandle);
+      const nextName = item?.displayName || masterName || existing?.displayName || spec.defaultSandboxName;
+      return {
+        id: existing?.id ?? makeLocalId(`acc_${platform}`),
+        platform,
+        handle: nextHandle,
+        displayName: nextName,
+        profileUrl: item?.profileUrl || buildProfileUrl(platform, nextHandle),
+        connectionMode: 'sandbox',
+        autoSelectByDefault: true,
+        connectedAt: existing?.connectedAt ?? now,
+        lastSyncedAt: now,
+        scopes: [...spec.scopes],
+        authVerified: true,
+        loginIdentifier: loginCheck.loginIdentifier,
+        loggedInAt: now,
+      };
+    });
+
+    const unifiedHub: UnifiedSocialHub = {
+      masterName: bundleMeta?.masterName || masterName || ws.unifiedHub?.masterName || 'Higayon Studio',
+      slug:
+        bundleMeta?.slug ||
+        buildUnifiedHubSlug(masterName || 'Higayon Studio', brandHandle || nextAccounts[0]?.handle),
+      updatedAt: now,
+    };
+
+    writeLocalWorkspace({ ...ws, accounts: nextAccounts, unifiedHub });
+    return { accounts: nextAccounts, unifiedHub } as unknown as T;
+  }
+
+  if (cleanUrl === '/api/accounts/link-bundle' && upperMethod === 'POST') {
+    const addresses = (
+      body.addresses && typeof body.addresses === 'object' ? body.addresses : {}
+    ) as Partial<Record<PlatformId, string>>;
+    const masterName =
+      typeof body.masterName === 'string' ? body.masterName.trim() : '';
+
+    const parsed = parseAndLinkSocialAddresses(addresses, { masterName });
+    if (!parsed.valid) {
+      throw new Error(parsed.firstError);
+    }
+
+    const missingLogin = findMissingLoginPlatforms(ws.accounts);
+    let fallbackLoginId: string | undefined;
+    if (missingLogin.length > 0) {
+      const hasCreds = typeof body.loginIdentifier === 'string' && body.loginIdentifier.trim().length > 0;
+      if (!hasCreds) {
+        const names = missingLogin.map((p) => PLATFORM_SPECS[p].name).join(', ');
+        throw new Error(`Semua media sosial harus login terlebih dahulu sebelum ditautkan (${names}).`);
+      }
+      const check = validateAccountLoginInput({
+        loginIdentifier: body.loginIdentifier as string,
+        password: typeof body.password === 'string' ? body.password : '',
+      });
+      if (!check.valid) throw new Error(check.error);
+      fallbackLoginId = check.loginIdentifier;
+    }
+
+    const existingMap = new Map(ws.accounts.map((a) => [a.platform, a]));
+    const nextAccounts: ConnectedAccount[] = parsed.items.map((item) => {
+      const prev = existingMap.get(item.platform);
+      const spec = PLATFORM_SPECS[item.platform];
+      return {
+        id: prev?.id ?? makeLocalId(`acc_${item.platform}`),
+        platform: item.platform,
+        handle: item.handle,
+        displayName: item.displayName,
+        profileUrl: item.profileUrl,
+        connectionMode: prev?.connectionMode === 'oauth' ? 'oauth' : 'sandbox',
+        autoSelectByDefault: true,
+        connectedAt: prev?.connectedAt ?? now,
+        lastSyncedAt: now,
+        scopes: prev?.scopes ?? [...spec.scopes],
+        authVerified: true,
+        loginIdentifier: prev?.loginIdentifier || fallbackLoginId,
+        loggedInAt: prev?.loggedInAt || now,
+      };
+    });
+
+    const unifiedHub: UnifiedSocialHub = {
+      masterName: parsed.masterName,
+      slug: parsed.slug,
+      updatedAt: now,
+    };
+
+    writeLocalWorkspace({
+      ...ws,
+      accounts: nextAccounts,
+      unifiedHub,
+    });
+
+    return { accounts: nextAccounts, unifiedHub } as unknown as T;
+  }
+
+  if (cleanUrl === '/api/accounts/connect-all-sandbox' && upperMethod === 'POST') {
+    const missingLogin = findMissingLoginPlatforms(ws.accounts);
+    let verifiedLoginId: string | undefined;
+    if (missingLogin.length > 0) {
+      const check = validateAccountLoginInput({
+        loginIdentifier: typeof body.loginIdentifier === 'string' ? body.loginIdentifier : '',
+        password: typeof body.password === 'string' ? body.password : '',
+      });
+      if (!check.valid) {
+        const missingNames = missingLogin.map((p) => PLATFORM_SPECS[p].name).join(', ');
+        throw new Error(`Silakan login media sosial terlebih dahulu untuk: ${missingNames}.`);
+      }
+      verifiedLoginId = check.loginIdentifier;
+    }
+
+    const brandHandle =
+      typeof body.brandHandle === 'string' ? body.brandHandle.trim() : '';
+    const brandName =
+      typeof body.brandName === 'string' ? body.brandName.trim() : '';
+    const overwrite = Boolean(body.overwrite);
+    const existingMap = new Map(ws.accounts.map((a) => [a.platform, a]));
+
+    const nextAccounts: ConnectedAccount[] = PLATFORM_ORDER.map((platform) => {
+      const existing = existingMap.get(platform);
+      if (existing && isAccountLoggedIn(existing) && (!overwrite || existing.connectionMode === 'oauth')) {
+        return existing;
+      }
+      const spec = PLATFORM_SPECS[platform];
+      const nextHandle = brandHandle
+        ? normalizeHandle(platform, brandHandle)
+        : existing?.handle || spec.defaultSandboxHandle;
+      const nextName = brandName || existing?.displayName || spec.defaultSandboxName;
+      return {
+        id: existing?.id ?? makeLocalId(`acc_${platform}`),
+        platform,
+        handle: nextHandle,
+        displayName: nextName,
+        profileUrl: buildProfileUrl(platform, nextHandle),
+        connectionMode: 'sandbox',
+        autoSelectByDefault: existing && !overwrite ? existing.autoSelectByDefault : true,
+        connectedAt: existing?.connectedAt ?? now,
+        lastSyncedAt: now,
+        scopes: [...spec.scopes],
+        authVerified: true,
+        loginIdentifier: verifiedLoginId || existing?.loginIdentifier,
+        loggedInAt: existing?.loggedInAt || now,
+      };
+    });
+
+    const unifiedHub: UnifiedSocialHub = {
+      masterName: brandName || ws.unifiedHub?.masterName || 'Higayon Studio',
+      slug: buildUnifiedHubSlug(
+        brandName || 'Higayon Studio',
+        brandHandle || nextAccounts[0]?.handle
+      ),
+      updatedAt: now,
+    };
+
+    writeLocalWorkspace({ ...ws, accounts: nextAccounts, unifiedHub });
+    return { accounts: nextAccounts, unifiedHub } as unknown as T;
+  }
+
+  if (cleanUrl === '/api/accounts/connect-sandbox' && upperMethod === 'POST') {
+    const platform = typeof body.platform === 'string' ? body.platform : '';
+    if (!isPlatformId(platform)) {
+      throw new Error('Platform tidak valid.');
+    }
+    const existing = ws.accounts.find((a) => a.platform === platform);
+    const hasCreds = typeof body.loginIdentifier === 'string' && body.loginIdentifier.trim().length > 0;
+    let verifiedLoginId = existing?.loginIdentifier;
+    if (hasCreds || !existing || !isAccountLoggedIn(existing)) {
+      const check = validateAccountLoginInput({
+        loginIdentifier: typeof body.loginIdentifier === 'string' ? body.loginIdentifier : '',
+        password: typeof body.password === 'string' ? body.password : '',
+      });
+      if (!check.valid) throw new Error(check.error);
+      verifiedLoginId = check.loginIdentifier;
+    }
+
+    const rawHandle = typeof body.handle === 'string' ? body.handle.trim() : '';
+    const rawName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+    const handle = normalizeHandle(platform, rawHandle || rawName);
+    const resolved = resolveAccountProfileUrl(
+      platform,
+      handle,
+      typeof body.profileUrl === 'string' ? body.profileUrl : ''
+    );
+    if (!resolved.valid) {
+      throw new Error(resolved.error);
+    }
+    const spec = PLATFORM_SPECS[platform];
+    const saved: ConnectedAccount = {
+      id: existing?.id ?? makeLocalId(`acc_${platform}`),
+      platform,
+      handle,
+      displayName: rawName || handle.replace(/^@+/, ''),
+      profileUrl: resolved.url,
+      connectionMode: 'sandbox',
+      autoSelectByDefault: existing?.autoSelectByDefault ?? true,
+      connectedAt: existing?.connectedAt ?? now,
+      lastSyncedAt: now,
+      scopes: [...spec.scopes],
+      authVerified: true,
+      loginIdentifier: verifiedLoginId,
+      loggedInAt: existing?.loggedInAt || now,
     };
     const nextAccounts = existing
       ? ws.accounts.map((a) => (a.platform === platform ? saved : a))
@@ -406,12 +567,15 @@ export function executeLocalApiFallback<T>(
     const platform = accountMatch[1];
     if (upperMethod === 'PATCH') {
       const existing = ws.accounts.find((a) => a.platform === platform);
+      if (!existing || !isAccountLoggedIn(existing)) {
+        throw new Error(`Akun ${PLATFORM_SPECS[platform].name} wajib login terlebih dahulu.`);
+      }
       const spec = PLATFORM_SPECS[platform];
       const nextHandle =
         typeof body.handle === 'string' && body.handle.trim()
           ? normalizeHandle(platform, body.handle)
-          : existing?.handle ?? spec.defaultSandboxHandle;
-      let nextProfileUrl = existing?.profileUrl ?? buildProfileUrl(platform, nextHandle);
+          : existing.handle;
+      let nextProfileUrl = existing.profileUrl;
       if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
         const resolved = resolveAccountProfileUrl(platform, nextHandle, body.profileUrl);
         if (!resolved.valid) {
@@ -420,26 +584,20 @@ export function executeLocalApiFallback<T>(
         nextProfileUrl = resolved.url;
       }
       const updated: ConnectedAccount = {
-        id: existing?.id ?? makeLocalId(`acc_${platform}`),
-        platform,
+        ...existing,
         handle: nextHandle,
         displayName:
           typeof body.displayName === 'string' && body.displayName.trim()
             ? body.displayName.trim()
-            : existing?.displayName ?? spec.defaultSandboxName,
+            : existing.displayName,
         profileUrl: nextProfileUrl,
-        connectionMode: existing?.connectionMode ?? 'sandbox',
         autoSelectByDefault:
           typeof body.autoSelectByDefault === 'boolean'
             ? body.autoSelectByDefault
-            : existing?.autoSelectByDefault ?? true,
-        connectedAt: existing?.connectedAt ?? now,
+            : existing.autoSelectByDefault,
         lastSyncedAt: now,
-        scopes: existing?.scopes ?? [...spec.scopes],
       };
-      const nextAccounts = existing
-        ? ws.accounts.map((a) => (a.platform === platform ? updated : a))
-        : [...ws.accounts, updated];
+      const nextAccounts = ws.accounts.map((a) => (a.platform === platform ? updated : a));
       writeLocalWorkspace({ ...ws, accounts: nextAccounts });
       return { account: updated } as unknown as T;
     }
@@ -684,6 +842,35 @@ export function executeLocalApiFallback<T>(
           : body.outroClip !== undefined
             ? (body.outroClip as VideoTemplateConfig['outroClip'])
             : existing?.outroClip ?? null,
+      overlayImage:
+        body.overlayImage === null
+          ? null
+          : body.overlayImage &&
+              typeof body.overlayImage === 'object' &&
+              typeof (body.overlayImage as Record<string, unknown>).mediaUrl === 'string'
+            ? {
+                mediaUrl: (body.overlayImage as { mediaUrl: string }).mediaUrl,
+                fileName:
+                  typeof (body.overlayImage as { fileName?: unknown }).fileName === 'string'
+                    ? (body.overlayImage as { fileName: string }).fileName
+                    : 'gambar-tempel.png',
+                byteSize:
+                  typeof (body.overlayImage as { byteSize?: unknown }).byteSize === 'number'
+                    ? (body.overlayImage as { byteSize: number }).byteSize
+                    : 0,
+                position:
+                  typeof (body.overlayImage as { position?: unknown }).position === 'string' &&
+                  isTemplateOverlayPosition(
+                    (body.overlayImage as { position: string }).position
+                  )
+                    ? ((body.overlayImage as { position: VideoTemplateConfig['overlayImage'] extends infer O
+                        ? O extends { position: infer P }
+                          ? P
+                          : never
+                        : never }).position)
+                    : 'top-left',
+              }
+            : existing?.overlayImage ?? null,
       isDefault: existing?.isDefault,
       updatedAt: now,
     };

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   PLATFORM_SPECS,
   computeWorkspaceMetrics,
+  isAccountLoggedIn,
   isPlatformId,
   type ConnectedAccount,
   type CrossPostRecord,
@@ -19,12 +20,16 @@ import {
 } from './utils/localWorkspace';
 import { AccountConnectModal } from './components/AccountConnectModal';
 import { AccountsHub } from './components/AccountsHub';
+import { BatchLoginModal } from './components/BatchLoginModal';
 import { HistoryLinksView } from './components/HistoryLinksView';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OAuthGuideView } from './components/OAuthGuideView';
 import { OfflineBanner } from './components/OfflineBanner';
 import { Sidebar, type NavSection } from './components/Sidebar';
-import { StudioComposer } from './components/StudioComposer';
+import {
+  StudioComposer,
+  type PreloadedTemplateVideo,
+} from './components/StudioComposer';
 import { UnifiedHubModal } from './components/UnifiedHubModal';
 import { VideoTemplateStudio } from './components/VideoTemplateStudio';
 import { useGoogleDrive } from './hooks/useGoogleDrive';
@@ -78,6 +83,13 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modalPlatform, setModalPlatform] = useState<PlatformId | null>(null);
+  const [batchLoginOpen, setBatchLoginOpen] = useState(false);
+  const [pendingBundleForLogin, setPendingBundleForLogin] = useState<{
+    masterName: string;
+    addresses: Record<PlatformId, string>;
+  } | null>(null);
+  const [preloadedStudioVideo, setPreloadedStudioVideo] =
+    useState<PreloadedTemplateVideo | null>(null);
   const [hubModalOpen, setHubModalOpen] = useState(false);
   const [connectingAll, setConnectingAll] = useState(false);
   const [banner, setBanner] = useState<{
@@ -244,11 +256,33 @@ export default function App() {
     handle: string;
     displayName: string;
     profileUrl: string;
+    loginIdentifier?: string;
+    password?: string;
     isEdit: boolean;
     forceSandboxMode?: boolean;
   }) => {
     let savedAccount: ConnectedAccount;
-    if (payload.isEdit && !payload.forceSandboxMode) {
+    const existing = workspace?.accounts.find((a) => a.platform === payload.platform);
+    const shouldCallLogin =
+      !existing || !isAccountLoggedIn(existing) || Boolean(payload.password);
+
+    if (shouldCallLogin) {
+      const res = await apiRequest<{ account: ConnectedAccount }>(
+        '/api/accounts/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            platform: payload.platform,
+            loginIdentifier: payload.loginIdentifier,
+            password: payload.password,
+            handle: payload.handle,
+            displayName: payload.displayName,
+            profileUrl: payload.profileUrl,
+          }),
+        }
+      );
+      savedAccount = res.account;
+    } else if (payload.isEdit && !payload.forceSandboxMode) {
       const res = await apiRequest<{ account: ConnectedAccount }>(
         `/api/accounts/${payload.platform}`,
         {
@@ -271,6 +305,8 @@ export default function App() {
             handle: payload.handle,
             displayName: payload.displayName,
             profileUrl: payload.profileUrl,
+            loginIdentifier: payload.loginIdentifier,
+            password: payload.password,
           }),
         }
       );
@@ -285,9 +321,41 @@ export default function App() {
     });
     setBanner({
       type: 'success',
-      message: `Akun ${PLATFORM_SPECS[payload.platform].name} (${savedAccount.handle}) berhasil ditautkan.`,
+      message: `Login ${PLATFORM_SPECS[payload.platform].name} (${savedAccount.handle}) berhasil & tersambung ke tautannya.`,
     });
     void fetchWorkspace();
+  };
+
+  const handleLoginAllAccounts = async (payload: {
+    loginIdentifier: string;
+    password: string;
+    masterName: string;
+    brandHandle: string;
+    addresses?: Partial<Record<PlatformId, string>>;
+  }) => {
+    setConnectingAll(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{
+        accounts: ConnectedAccount[];
+        unifiedHub?: UnifiedSocialHub;
+      }>('/api/accounts/login-all', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (Array.isArray(res.accounts)) {
+        applyAccountsUpdate(() => res.accounts, res.unifiedHub);
+      }
+      setPendingBundleForLogin(null);
+      setBanner({
+        type: 'success',
+        message:
+          'Keenam akun media sosial berhasil login dan tersambung dengan tautannya.',
+      });
+      void fetchWorkspace();
+    } finally {
+      setConnectingAll(false);
+    }
   };
 
   const handleLinkSocialBundle = async (payload: {
@@ -313,6 +381,13 @@ export default function App() {
           'Keenam alamat (YouTube, Instagram, TikTok, Threads, X, dan Facebook) berhasil ditautkan menjadi 1.',
       });
       void fetchWorkspace();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/login terlebih dahulu/i.test(msg)) {
+        setPendingBundleForLogin(payload);
+        setBatchLoginOpen(true);
+      }
+      throw err;
     } finally {
       setConnectingAll(false);
     }
@@ -666,7 +741,13 @@ export default function App() {
                   activeTemplateId={activeTemplateId}
                   isOnline={isOnline}
                   drive={drive}
+                  preloadedVideo={preloadedStudioVideo}
+                  onConsumePreloadedVideo={() => setPreloadedStudioVideo(null)}
                   onOpenConnectModal={(plat) => setModalPlatform(plat)}
+                  onOpenBatchLogin={() => {
+                    setPendingBundleForLogin(null);
+                    setBatchLoginOpen(true);
+                  }}
                   onConnectAllSandbox={handleConnectAllSandbox}
                   onPostPublished={handlePostPublished}
                   onSelectActiveTemplate={handleSelectActiveTemplate}
@@ -688,6 +769,11 @@ export default function App() {
                     void handleSelectActiveTemplate(tplId);
                     setActiveSection('studio');
                   }}
+                  onSendComposedVideoToStudio={(composed) => {
+                    void handleSelectActiveTemplate(composed.templateId);
+                    setPreloadedStudioVideo(composed);
+                    setActiveSection('studio');
+                  }}
                 />
               )}
 
@@ -699,6 +785,10 @@ export default function App() {
                   oauthStatuses={workspace.platformsConfigStatus}
                   drive={drive}
                   onOpenConnectModal={(plat) => setModalPlatform(plat)}
+                  onOpenBatchLogin={(pending) => {
+                    setPendingBundleForLogin(pending ?? null);
+                    setBatchLoginOpen(true);
+                  }}
                   onLinkSocialBundle={handleLinkSocialBundle}
                   onConnectAllSandbox={handleConnectAllSandbox}
                   onToggleAutoSelect={handleToggleAutoSelect}
@@ -747,6 +837,22 @@ export default function App() {
         onClose={() => setModalPlatform(null)}
         onStartOAuth={handleStartOAuth}
         onSaveSandbox={handleSaveSandboxAccount}
+      />
+
+      <BatchLoginModal
+        open={batchLoginOpen}
+        accounts={accounts}
+        oauthStatuses={workspace?.platformsConfigStatus}
+        initialMasterName={
+          pendingBundleForLogin?.masterName || workspace?.unifiedHub?.masterName
+        }
+        initialAddresses={pendingBundleForLogin?.addresses}
+        onClose={() => {
+          setBatchLoginOpen(false);
+          setPendingBundleForLogin(null);
+        }}
+        onStartOAuth={handleStartOAuth}
+        onSubmitLoginAll={handleLoginAllAccounts}
       />
 
       <UnifiedHubModal

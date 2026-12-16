@@ -454,6 +454,9 @@ export async function exchangePlatformOAuthCode(
     connectedAt: now,
     lastSyncedAt: now,
     scopes: PLATFORM_SPECS[platform].scopes,
+    authVerified: true,
+    loginIdentifier: handle,
+    loggedInAt: now,
     tokens,
   };
 }
@@ -1055,7 +1058,8 @@ export function createSandboxAccountRecord(
   platform: PlatformId,
   customHandle?: string,
   customDisplayName?: string,
-  customProfileUrl?: string
+  customProfileUrl?: string,
+  loginIdentifier?: string
 ): StoredAccountRecord {
   const spec = PLATFORM_SPECS[platform];
   const handle = normalizeHandle(
@@ -1065,6 +1069,7 @@ export function createSandboxAccountRecord(
   const displayName = customDisplayName?.trim() || spec.defaultSandboxName;
   const profileUrl = customProfileUrl?.trim() || buildProfileUrl(platform, handle);
   const now = new Date().toISOString();
+  const cleanLogin = loginIdentifier?.trim();
 
   return {
     id: `acc_${platform}_${crypto.randomBytes(4).toString('hex')}`,
@@ -1077,6 +1082,9 @@ export function createSandboxAccountRecord(
     connectedAt: now,
     lastSyncedAt: now,
     scopes: spec.scopes,
+    authVerified: Boolean(cleanLogin),
+    loginIdentifier: cleanLogin || undefined,
+    loggedInAt: cleanLogin ? now : undefined,
   };
 }
 

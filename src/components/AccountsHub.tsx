@@ -5,8 +5,10 @@ import {
   ExternalLink,
   HardDrive,
   Link2,
+  Lock,
   LogOut,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Unlink,
 } from 'lucide-react';
@@ -17,7 +19,9 @@ import {
   PLATFORM_SPECS,
   buildProfileUrl,
   buildUnifiedHubUrl,
+  findMissingLoginPlatforms,
   formatByteSize,
+  isAccountLoggedIn,
   normalizeHandle,
   parseAndLinkSocialAddresses,
   type ConnectedAccount,
@@ -35,6 +39,10 @@ interface AccountsHubProps {
   oauthStatuses: Record<PlatformId, PlatformOAuthConfigStatus>;
   drive: GoogleDriveState;
   onOpenConnectModal: (platform: PlatformId) => void;
+  onOpenBatchLogin: (pendingBundle?: {
+    masterName: string;
+    addresses: Record<PlatformId, string>;
+  }) => void;
   onLinkSocialBundle: (payload: {
     masterName: string;
     addresses: Record<PlatformId, string>;
@@ -71,6 +79,7 @@ export function AccountsHub({
   oauthStatuses,
   drive,
   onOpenConnectModal,
+  onOpenBatchLogin,
   onLinkSocialBundle,
   onConnectAllSandbox,
   onToggleAutoSelect,
@@ -91,6 +100,9 @@ export function AccountsHub({
 
   useEffect(() => {
     setAddresses(buildInitialAddressMap(accounts));
+    if (findMissingLoginPlatforms(accounts).length === 0) {
+      setBundleError(null);
+    }
   }, [accounts]);
 
   useEffect(() => {
@@ -103,6 +115,9 @@ export function AccountsHub({
   for (const acc of accounts) {
     accountMap.set(acc.platform, acc);
   }
+
+  const missingLoginPlatforms = findMissingLoginPlatforms(accounts);
+  const loggedInCount = PLATFORM_ORDER.length - missingLoginPlatforms.length;
 
   const currentHubUrl = buildUnifiedHubUrl(
     appUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
@@ -128,6 +143,20 @@ export function AccountsHub({
     const check = parseAndLinkSocialAddresses(addresses, { masterName });
     if (!check.valid) {
       setBundleError(check.firstError);
+      return;
+    }
+
+    if (missingLoginPlatforms.length > 0) {
+      const missingNames = missingLoginPlatforms
+        .map((p) => PLATFORM_SPECS[p].name)
+        .join(', ');
+      setBundleError(
+        `Semua media sosial harus login terlebih dahulu sebelum ditautkan (${missingNames}). Silakan lengkapi login pada jendela verifikasi.`
+      );
+      onOpenBatchLogin({
+        masterName: check.masterName,
+        addresses,
+      });
       return;
     }
 
@@ -168,34 +197,69 @@ export function AccountsHub({
           <div className="space-y-1.5">
             <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#F97316]">
               <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>TAUTKAN 6 ALAMAT JADI 1 · {accounts.length}/6 AKTIF</span>
+              <span>TAUTKAN 6 ALAMAT JADI 1 · {loggedInCount}/6 SUDAH LOGIN</span>
             </div>
             <h2 className="font-display text-lg sm:text-xl font-bold text-white">
-              Masukkan Alamat YouTube, Instagram, TikTok, Threads, X &amp; Facebook
+              Login &amp; Tautkan Alamat YouTube, Instagram, TikTok, Threads, X &amp; Facebook
             </h2>
             <p className="text-xs sm:text-sm text-slate-300 max-w-2xl">
-              Tempel URL profil atau @username untuk keenam platform di bawah lalu klik Tautkan Menjadi 1. Semua akun akan langsung terhubung ke satu tautan terpadu dan siap untuk sekali posting &amp; sekali upload.
+              Semua media sosial wajib login terlebih dahulu agar tersambung dengan tautannya. Masukkan akun dan keenam URL profil di bawah lalu klik Tautkan Menjadi 1.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() =>
-                void onConnectAllSandbox({
-                  brandName: 'Higayon Studio',
-                  brandHandle: '@higayon',
-                  overwrite: true,
-                })
-              }
+              onClick={() => onOpenBatchLogin()}
               disabled={connectingAll}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[42px] px-3.5 py-2 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
             >
-              <RefreshCw className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
-              <span>{connectingAll ? 'Menyinkronkan...' : 'Reset ke @higayon'}</span>
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {missingLoginPlatforms.length > 0
+                  ? 'Login 6 Akun Media Sosial'
+                  : 'Ganti / Verifikasi Login 6 Akun'}
+              </span>
             </button>
+
+            {missingLoginPlatforms.length === 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  void onConnectAllSandbox({
+                    brandName: 'Higayon Studio',
+                    brandHandle: '@higayon',
+                    overwrite: true,
+                  })
+                }
+                disabled={connectingAll}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
+                <span>{connectingAll ? 'Menyinkronkan...' : 'Sinkronkan ke @higayon'}</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {missingLoginPlatforms.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-amber-950/50 border border-amber-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-100">
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong className="text-white">{missingLoginPlatforms.length} akun belum login:</strong>{' '}
+                {missingLoginPlatforms.map((p) => PLATFORM_SPECS[p].name).join(', ')}. Semua media sosial harus login terlebih dahulu sebelum tautan aktif dan dapat menerima postingan.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenBatchLogin()}
+              className="px-3.5 py-2 rounded-lg bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 transition-colors whitespace-nowrap shrink-0"
+            >
+              Login Sekarang
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleBundleSubmit} className="space-y-4">
           <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
@@ -247,6 +311,8 @@ export function AccountsHub({
             {PLATFORM_ORDER.map((platform) => {
               const spec = PLATFORM_SPECS[platform];
               const inputId = `social-address-${platform}`;
+              const acc = accountMap.get(platform);
+              const loggedIn = isAccountLoggedIn(acc);
               return (
                 <div
                   key={platform}
@@ -265,8 +331,12 @@ export function AccountsHub({
                       </span>
                       <span>Alamat {spec.name}</span>
                     </span>
-                    <span className="text-[10px] font-mono text-slate-400">
-                      {accountMap.get(platform)?.handle || spec.defaultSandboxHandle}
+                    <span
+                      className={`text-[10px] font-mono ${
+                        loggedIn ? 'text-emerald-400' : 'text-amber-400'
+                      }`}
+                    >
+                      {loggedIn ? `Sudah Login (${acc?.handle})` : 'Wajib Login'}
                     </span>
                   </label>
                   <input
@@ -312,7 +382,9 @@ export function AccountsHub({
               <span>
                 {connectingAll
                   ? 'Menautkan 6 Akun...'
-                  : 'Tautkan Semua 6 Alamat Menjadi 1'}
+                  : missingLoginPlatforms.length > 0
+                    ? 'Login & Tautkan 6 Alamat Menjadi 1'
+                    : 'Tautkan Semua 6 Alamat Menjadi 1'}
               </span>
             </button>
 
@@ -413,6 +485,7 @@ export function AccountsHub({
         {PLATFORM_ORDER.map((platform) => {
           const spec = PLATFORM_SPECS[platform];
           const account = accountMap.get(platform);
+          const loggedIn = isAccountLoggedIn(account);
           const oauthInfo = oauthStatuses[platform];
 
           return (
@@ -423,7 +496,7 @@ export function AccountsHub({
             >
               <div
                 className="h-1 w-full"
-                style={{ backgroundColor: account ? spec.brandColor : '#E2E8F0' }}
+                style={{ backgroundColor: loggedIn ? spec.brandColor : '#E2E8F0' }}
               />
               <div className="p-5 flex-1 flex flex-col justify-between gap-5">
                 <div className="space-y-4">
@@ -440,24 +513,24 @@ export function AccountsHub({
                           {spec.name}
                         </h3>
                         <p className="text-xs text-slate-500">
-                          {account
+                          {loggedIn && account
                             ? account.connectionMode === 'oauth'
-                              ? 'Terhubung · OAuth Live'
-                              : 'Terhubung · Siap Posting'
-                            : 'Belum terhubung'}
+                              ? 'Sudah Login · OAuth Live'
+                              : `Sudah Login · ${account.loginIdentifier || 'Terverifikasi'}`
+                            : 'Wajib Login Terlebih Dahulu'}
                         </p>
                       </div>
                     </div>
                     <span
                       className={`text-xs font-mono font-medium whitespace-nowrap ${
-                        account ? 'text-emerald-700' : 'text-slate-400'
+                        loggedIn ? 'text-emerald-700' : 'text-amber-700'
                       }`}
                     >
-                      {account ? 'Aktif' : 'Nonaktif'}
+                      {loggedIn ? 'Login OK' : 'Belum Login'}
                     </span>
                   </div>
 
-                  {account ? (
+                  {loggedIn && account ? (
                     <div className="pt-3 border-t border-slate-100 space-y-2.5">
                       <div>
                         <p className="text-sm font-semibold text-slate-900 truncate">
@@ -499,8 +572,8 @@ export function AccountsHub({
                         OAuth server:{' '}
                         <span className="text-slate-700">
                           {oauthInfo?.configured
-                            ? 'Siap digunakan'
-                            : 'Belum diatur (Sandbox tersedia)'}
+                            ? 'OAuth API Resmi siap'
+                            : 'Login akun tersedia'}
                         </span>
                       </p>
                     </div>
@@ -508,7 +581,7 @@ export function AccountsHub({
                 </div>
 
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                  {account ? (
+                  {loggedIn && account ? (
                     <>
                       <button
                         type="button"
@@ -525,7 +598,7 @@ export function AccountsHub({
                         className="min-h-[44px] py-2 px-3 rounded-xl sm:rounded-lg border border-red-200 text-xs font-medium text-red-600 hover:bg-red-50 flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Unlink className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Putuskan</span>
+                        <span>Logout</span>
                       </button>
                     </>
                   ) : (
@@ -534,8 +607,8 @@ export function AccountsHub({
                       onClick={() => onOpenConnectModal(platform)}
                       className="w-full min-h-[44px] py-2 px-3 rounded-xl sm:rounded-lg bg-[#0B0F17] text-white text-xs font-medium hover:bg-slate-800 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
                     >
-                      <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Hubungkan {spec.name}</span>
+                      <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Login &amp; Hubungkan {spec.name}</span>
                     </button>
                   )}
                 </div>

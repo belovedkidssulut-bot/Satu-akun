@@ -1,10 +1,12 @@
-import { Check, CheckCircle2, Copy, ExternalLink, KeyRound, Link2, X } from 'lucide-react';
+import { Check, CheckCircle2, Copy, ExternalLink, KeyRound, Link2, Lock, UserCheck, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   PLATFORM_SPECS,
   buildProfileUrl,
+  isAccountLoggedIn,
   normalizeHandle,
   resolveAccountProfileUrl,
+  validateAccountLoginInput,
   type ConnectedAccount,
   type PlatformId,
 } from '../shared/socialLogic';
@@ -22,6 +24,8 @@ interface AccountConnectModalProps {
     handle: string;
     displayName: string;
     profileUrl: string;
+    loginIdentifier?: string;
+    password?: string;
     isEdit: boolean;
     forceSandboxMode?: boolean;
   }) => Promise<void>;
@@ -36,6 +40,8 @@ export function AccountConnectModal({
   onSaveSandbox,
 }: AccountConnectModalProps) {
   const [activeTab, setActiveTab] = useState<'workspace' | 'oauth'>('workspace');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [handle, setHandle] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [profileUrl, setProfileUrl] = useState('');
@@ -45,11 +51,14 @@ export function AccountConnectModal({
   const [oauthFallbackUrl, setOauthFallbackUrl] = useState<string | null>(null);
 
   const isOAuthConfigured = oauthStatus?.configured ?? false;
+  const alreadyLoggedIn = isAccountLoggedIn(existingAccount);
 
   useEffect(() => {
     if (!platform) return;
     const spec = PLATFORM_SPECS[platform];
     const initialHandle = existingAccount?.handle ?? spec.defaultSandboxHandle;
+    setLoginIdentifier(existingAccount?.loginIdentifier ?? '');
+    setPassword('');
     setHandle(initialHandle);
     setDisplayName(existingAccount?.displayName ?? spec.defaultSandboxName);
     setProfileUrl(
@@ -89,6 +98,26 @@ export function AccountConnectModal({
   const handleSandboxSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const needsLoginCheck =
+      !alreadyLoggedIn || Boolean(loginIdentifier.trim() && password.trim());
+    let verifiedLoginId = existingAccount?.loginIdentifier;
+
+    if (!alreadyLoggedIn || password.trim().length > 0) {
+      const loginCheck = validateAccountLoginInput({
+        loginIdentifier,
+        password,
+      });
+      if (!loginCheck.valid) {
+        setError(loginCheck.error);
+        return;
+      }
+      verifiedLoginId = loginCheck.loginIdentifier;
+    } else if (needsLoginCheck && !verifiedLoginId) {
+      setError(`Silakan login akun ${spec.name} terlebih dahulu.`);
+      return;
+    }
+
     if (!handle.trim() && !displayName.trim()) {
       setError('Nama akun atau username/handle wajib diisi.');
       return;
@@ -109,6 +138,8 @@ export function AccountConnectModal({
         handle: normalized,
         displayName: cleanDisplayName,
         profileUrl: resolvedUrl.url,
+        loginIdentifier: verifiedLoginId,
+        password: password || undefined,
         isEdit: Boolean(existingAccount),
         forceSandboxMode: existingAccount?.connectionMode === 'oauth',
       });
@@ -158,12 +189,12 @@ export function AccountConnectModal({
                 id="connect-modal-title"
                 className="font-display text-base font-semibold text-slate-900 truncate"
               >
-                {existingAccount
+                {alreadyLoggedIn
                   ? `Kelola Akun ${spec.name}`
-                  : `Hubungkan Akun ${spec.name}`}
+                  : `Login & Hubungkan ${spec.name}`}
               </h2>
               <p className="text-xs text-slate-500">
-                Tautkan identitas akun atau otorisasi API {spec.name}
+                Wajib login terlebih dahulu agar tautan {spec.name} tersambung
               </p>
             </div>
           </div>
@@ -180,7 +211,7 @@ export function AccountConnectModal({
         <div className="px-5 sm:px-6 pt-4">
           <div
             role="tablist"
-            aria-label={`Metode koneksi ${spec.name}`}
+            aria-label={`Metode login ${spec.name}`}
             className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl sm:rounded-lg"
           >
             <button
@@ -195,7 +226,7 @@ export function AccountConnectModal({
               }`}
             >
               <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Hubungkan Akun</span>
+              <span>Login Akun {spec.name}</span>
             </button>
             <button
               type="button"
@@ -226,11 +257,74 @@ export function AccountConnectModal({
 
           {activeTab === 'workspace' ? (
             <form onSubmit={handleSandboxSubmit} className="space-y-4">
-              <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 flex items-start gap-2.5 text-xs text-emerald-900">
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>
-                  Siap langsung dipakai: setiap postingan dan media dari SatukanPost otomatis terhubung ke username dan URL profil {spec.name} di bawah ini.
-                </span>
+              {alreadyLoggedIn ? (
+                <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 flex items-start gap-2.5 text-xs text-emerald-900">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    Akun sudah login ({existingAccount?.loginIdentifier || existingAccount?.handle}) dan tersambung ke URL profil {spec.name}.
+                  </span>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-900">
+                  <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    Masuk ke akun {spec.name} terlebih dahulu dengan email/username dan kata sandi agar tautan profil dapat terhubung dan menerima postingan.
+                  </span>
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div>
+                  <label
+                    htmlFor="account-login-identifier"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Email / Username / Nomor HP Login {spec.name}
+                  </label>
+                  <div className="relative">
+                    <UserCheck
+                      className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="account-login-identifier"
+                      type="text"
+                      autoComplete="username"
+                      value={loginIdentifier}
+                      onChange={(e) => setLoginIdentifier(e.target.value)}
+                      placeholder={`Email atau username ${spec.name} Anda`}
+                      className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#C83E1B]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="account-login-password"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    {alreadyLoggedIn
+                      ? 'Kata Sandi Baru (Kosongkan jika tidak ganti login)'
+                      : `Kata Sandi Akun ${spec.name}`}
+                  </label>
+                  <div className="relative">
+                    <Lock
+                      className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="account-login-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={
+                        alreadyLoggedIn ? 'Opsional' : 'Minimal 4 karakter'
+                      }
+                      className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:border-[#C83E1B]"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div>
@@ -299,10 +393,10 @@ export function AccountConnectModal({
                   className="min-h-[44px] px-4 py-2 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-sm font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap"
                 >
                   {submitting
-                    ? 'Menyimpan...'
-                    : existingAccount
+                    ? 'Memverifikasi Login...'
+                    : alreadyLoggedIn
                       ? 'Simpan Perubahan'
-                      : `Hubungkan ${spec.name}`}
+                      : `Login & Hubungkan ${spec.name}`}
                 </button>
               </div>
             </form>

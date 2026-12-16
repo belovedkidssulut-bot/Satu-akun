@@ -13,7 +13,11 @@ import {
   buildUnifiedHubSlug,
   composePlatformPayload,
   computeWorkspaceMetrics,
+  findMissingLoginPlatforms,
+  inferClipMediaType,
+  isAccountLoggedIn,
   isPlatformId,
+  isTemplateOverlayPosition,
   isVideoTemplateAspectRatio,
   isVideoTemplateTheme,
   isVideoWatermarkPosition,
@@ -26,6 +30,7 @@ import {
   sanitizeExternalUrl,
   sanitizeMediaOrExternalUrl,
   sanitizePlatformOverrides,
+  validateAccountLoginInput,
   validateMediaUpload,
   validatePostForPlatforms,
   validateVideoTemplate,
@@ -36,6 +41,7 @@ import {
   type PlatformId,
   type PlatformPostLink,
   type PostStatus,
+  type TemplateOverlayImage,
   type VideoClipSlot,
   type VideoTemplateConfig,
 } from './src/shared/socialLogic.ts';
@@ -616,9 +622,11 @@ async function startServer(): Promise<void> {
 
   app.get(['/auth/callback/:platform', '/auth/callback/:platform/'], handleOAuthCallback);
 
-  app.post('/api/accounts/connect-sandbox', (req, res) => {
+  app.post('/api/accounts/login', (req, res) => {
     const body = (req.body || {}) as {
       platform?: string;
+      loginIdentifier?: string;
+      password?: string;
       handle?: string;
       displayName?: string;
       profileUrl?: string;
@@ -627,6 +635,176 @@ async function startServer(): Promise<void> {
     if (!body.platform || !isPlatformId(body.platform)) {
       res.status(400).json({ error: 'Platform tidak valid.' });
       return;
+    }
+
+    const loginCheck = validateAccountLoginInput({
+      loginIdentifier: body.loginIdentifier,
+      password: body.password,
+    });
+    if (!loginCheck.valid) {
+      res.status(400).json({ error: loginCheck.error });
+      return;
+    }
+
+    const handleInput = typeof body.handle === 'string' ? body.handle.trim() : '';
+    const rawDisplayName =
+      typeof body.displayName === 'string' ? body.displayName.trim() : '';
+
+    const normalizedHandle = normalizeHandle(
+      body.platform,
+      handleInput || loginCheck.loginIdentifier.split('@')[0] || PLATFORM_SPECS[body.platform].defaultSandboxHandle
+    );
+    const displayNameInput =
+      rawDisplayName || normalizedHandle.replace(/^@+/, '');
+
+    const resolvedProfile = resolveAccountProfileUrl(
+      body.platform,
+      normalizedHandle,
+      typeof body.profileUrl === 'string' ? body.profileUrl : ''
+    );
+    if (!resolvedProfile.valid) {
+      res.status(400).json({ error: resolvedProfile.error });
+      return;
+    }
+
+    const existing = getStoredAccount(body.platform);
+    const record = createSandboxAccountRecord(
+      body.platform,
+      normalizedHandle,
+      displayNameInput,
+      resolvedProfile.url,
+      loginCheck.loginIdentifier
+    );
+    if (existing) {
+      record.autoSelectByDefault = existing.autoSelectByDefault;
+    }
+    const saved = upsertStoredAccount(record);
+    res.json({ account: saved });
+  });
+
+  app.post('/api/accounts/login-all', (req, res) => {
+    const body = (req.body || {}) as {
+      loginIdentifier?: string;
+      password?: string;
+      masterName?: string;
+      brandHandle?: string;
+      addresses?: Partial<Record<PlatformId, string>>;
+      overwrite?: boolean;
+    };
+
+    const loginCheck = validateAccountLoginInput({
+      loginIdentifier: body.loginIdentifier,
+      password: body.password,
+    });
+    if (!loginCheck.valid) {
+      res.status(400).json({ error: loginCheck.error });
+      return;
+    }
+
+    const brandHandle =
+      typeof body.brandHandle === 'string' && body.brandHandle.trim()
+        ? body.brandHandle.trim()
+        : '';
+    const masterName =
+      typeof body.masterName === 'string' && body.masterName.trim()
+        ? body.masterName.trim()
+        : '';
+    const shouldOverwrite = body.overwrite !== false;
+
+    const customAddresses =
+      body.addresses && typeof body.addresses === 'object' ? body.addresses : null;
+
+    let parsedBundleItems: Map<PlatformId, { handle: string; displayName: string; profileUrl: string }> | null =
+      null;
+    let bundleMeta: { masterName: string; slug: string } | null = null;
+    if (customAddresses && PLATFORM_ORDER.every((p) => Boolean(customAddresses[p]?.trim()))) {
+      const parsed = parseAndLinkSocialAddresses(customAddresses, { masterName });
+      if (!parsed.valid) {
+        res.status(400).json({ error: parsed.firstError, errors: parsed.errors });
+        return;
+      }
+      parsedBundleItems = new Map(parsed.items.map((item) => [item.platform, item]));
+      bundleMeta = { masterName: parsed.masterName, slug: parsed.slug };
+    }
+
+    const recordsToSave = PLATFORM_ORDER.map((platform) => {
+      const existing = getStoredAccount(platform);
+      if (existing && existing.connectionMode === 'oauth' && isAccountLoggedIn(existing)) {
+        return existing;
+      }
+      const bundleItem = parsedBundleItems?.get(platform);
+      const nextHandle =
+        bundleItem?.handle ||
+        (brandHandle
+          ? normalizeHandle(platform, brandHandle)
+          : existing?.handle || PLATFORM_SPECS[platform].defaultSandboxHandle);
+      const nextName =
+        bundleItem?.displayName ||
+        masterName ||
+        existing?.displayName ||
+        PLATFORM_SPECS[platform].defaultSandboxName;
+      const nextProfileUrl =
+        bundleItem?.profileUrl || buildProfileUrl(platform, nextHandle);
+
+      const record = createSandboxAccountRecord(
+        platform,
+        nextHandle,
+        nextName,
+        nextProfileUrl,
+        loginCheck.loginIdentifier
+      );
+      record.autoSelectByDefault =
+        existing && !shouldOverwrite ? existing.autoSelectByDefault : true;
+      return record;
+    });
+
+    const savedAccounts = upsertManyStoredAccounts(recordsToSave);
+    const unifiedHub = setUnifiedHub({
+      masterName:
+        bundleMeta?.masterName || masterName || getUnifiedHub().masterName || 'Higayon Studio',
+      slug:
+        bundleMeta?.slug ||
+        buildUnifiedHubSlug(
+          masterName || 'Higayon Studio',
+          brandHandle || savedAccounts[0]?.handle
+        ),
+      updatedAt: new Date().toISOString(),
+    });
+
+    res.json({ accounts: savedAccounts, unifiedHub });
+  });
+
+  app.post('/api/accounts/connect-sandbox', (req, res) => {
+    const body = (req.body || {}) as {
+      platform?: string;
+      handle?: string;
+      displayName?: string;
+      profileUrl?: string;
+      loginIdentifier?: string;
+      password?: string;
+    };
+
+    if (!body.platform || !isPlatformId(body.platform)) {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+
+    const existing = getStoredAccount(body.platform);
+    const hasCredentials =
+      typeof body.loginIdentifier === 'string' &&
+      body.loginIdentifier.trim().length > 0;
+    let verifiedLoginId = existing?.loginIdentifier || '';
+
+    if (hasCredentials || !existing || !isAccountLoggedIn(existing)) {
+      const loginCheck = validateAccountLoginInput({
+        loginIdentifier: body.loginIdentifier,
+        password: body.password,
+      });
+      if (!loginCheck.valid) {
+        res.status(401).json({ error: loginCheck.error, requiresLogin: true });
+        return;
+      }
+      verifiedLoginId = loginCheck.loginIdentifier;
     }
 
     const handleInput = typeof body.handle === 'string' ? body.handle.trim() : '';
@@ -657,12 +835,12 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const existing = getStoredAccount(body.platform);
     const record = createSandboxAccountRecord(
       body.platform,
       normalizedHandle,
       displayNameInput,
-      resolvedProfile.url
+      resolvedProfile.url,
+      verifiedLoginId
     );
     if (existing) {
       record.autoSelectByDefault = existing.autoSelectByDefault;
@@ -676,7 +854,31 @@ async function startServer(): Promise<void> {
       brandHandle?: string;
       brandName?: string;
       overwrite?: boolean;
+      loginIdentifier?: string;
+      password?: string;
     };
+
+    const existingAccounts = listPublicAccounts();
+    const missingLogin = findMissingLoginPlatforms(existingAccounts);
+    let verifiedLoginId: string | undefined;
+
+    if (missingLogin.length > 0) {
+      const loginCheck = validateAccountLoginInput({
+        loginIdentifier: body.loginIdentifier,
+        password: body.password,
+      });
+      if (!loginCheck.valid) {
+        const missingNames = missingLogin.map((p) => PLATFORM_SPECS[p].name).join(', ');
+        res.status(401).json({
+          error: `Silakan login media sosial terlebih dahulu untuk: ${missingNames}.`,
+          requiresLogin: true,
+          missingLoginPlatforms: missingLogin,
+        });
+        return;
+      }
+      verifiedLoginId = loginCheck.loginIdentifier;
+    }
+
     const brandHandle =
       typeof body.brandHandle === 'string' && body.brandHandle.trim()
         ? body.brandHandle.trim()
@@ -690,7 +892,11 @@ async function startServer(): Promise<void> {
     const recordsToSave = [] as ReturnType<typeof createSandboxAccountRecord>[];
     const finalAccounts = PLATFORM_ORDER.map((platform) => {
       const existing = getStoredAccount(platform);
-      if (existing && (!shouldOverwrite || existing.connectionMode === 'oauth')) {
+      if (
+        existing &&
+        isAccountLoggedIn(existing) &&
+        (!shouldOverwrite || existing.connectionMode === 'oauth')
+      ) {
         return existing;
       }
       const nextHandle = brandHandle
@@ -701,7 +907,9 @@ async function startServer(): Promise<void> {
       const record = createSandboxAccountRecord(
         platform,
         nextHandle,
-        nextName
+        nextName,
+        undefined,
+        verifiedLoginId || existing?.loginIdentifier
       );
       if (existing && !shouldOverwrite) {
         record.autoSelectByDefault = existing.autoSelectByDefault;
@@ -732,6 +940,8 @@ async function startServer(): Promise<void> {
     const body = (req.body || {}) as {
       masterName?: string;
       addresses?: Partial<Record<PlatformId, string>>;
+      loginIdentifier?: string;
+      password?: string;
     };
     const addresses =
       body.addresses && typeof body.addresses === 'object' ? body.addresses : {};
@@ -744,6 +954,35 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const missingLogin = findMissingLoginPlatforms(listPublicAccounts());
+    let fallbackLoginId: string | undefined;
+    if (missingLogin.length > 0) {
+      const hasInlineCreds =
+        typeof body.loginIdentifier === 'string' && body.loginIdentifier.trim().length > 0;
+      if (!hasInlineCreds) {
+        const names = missingLogin.map((p) => PLATFORM_SPECS[p].name).join(', ');
+        res.status(401).json({
+          error: `Semua media sosial harus login terlebih dahulu sebelum ditautkan (${names}).`,
+          requiresLogin: true,
+          missingLoginPlatforms: missingLogin,
+        });
+        return;
+      }
+      const loginCheck = validateAccountLoginInput({
+        loginIdentifier: body.loginIdentifier,
+        password: body.password,
+      });
+      if (!loginCheck.valid) {
+        res.status(401).json({
+          error: loginCheck.error,
+          requiresLogin: true,
+          missingLoginPlatforms: missingLogin,
+        });
+        return;
+      }
+      fallbackLoginId = loginCheck.loginIdentifier;
+    }
+
     const recordsToSave = parsed.items.map((item) => {
       const existing = getStoredAccount(item.platform);
       if (existing && existing.connectionMode === 'oauth') {
@@ -753,6 +992,7 @@ async function startServer(): Promise<void> {
           displayName: item.displayName,
           profileUrl: item.profileUrl,
           autoSelectByDefault: true,
+          authVerified: true,
           lastSyncedAt: new Date().toISOString(),
         };
       }
@@ -760,7 +1000,8 @@ async function startServer(): Promise<void> {
         item.platform,
         item.handle,
         item.displayName,
-        item.profileUrl
+        item.profileUrl,
+        existing?.loginIdentifier || fallbackLoginId
       );
       record.autoSelectByDefault = true;
       return record;
@@ -780,6 +1021,15 @@ async function startServer(): Promise<void> {
     const rawPlatform = req.params.platform;
     if (!isPlatformId(rawPlatform)) {
       res.status(400).json({ error: 'Platform tidak dikenal.' });
+      return;
+    }
+
+    const existing = getStoredAccount(rawPlatform);
+    if (!existing || !isAccountLoggedIn(existing)) {
+      res.status(401).json({
+        error: `Akun ${PLATFORM_SPECS[rawPlatform].name} wajib login terlebih dahulu.`,
+        requiresLogin: true,
+      });
       return;
     }
 
@@ -820,22 +1070,7 @@ async function startServer(): Promise<void> {
     });
 
     if (!updated) {
-      // Auto-upsert cleanly if account state was absent (e.g. cold restart or out-of-sync client)
-      const fallbackHandle = nextHandle || PLATFORM_SPECS[rawPlatform].defaultSandboxHandle;
-      const fallbackName =
-        (typeof body.displayName === 'string' && body.displayName.trim()) ||
-        PLATFORM_SPECS[rawPlatform].defaultSandboxName;
-      const record = createSandboxAccountRecord(
-        rawPlatform,
-        fallbackHandle,
-        fallbackName,
-        nextProfileUrl
-      );
-      if (typeof body.autoSelectByDefault === 'boolean') {
-        record.autoSelectByDefault = body.autoSelectByDefault;
-      }
-      const saved = upsertStoredAccount(record);
-      res.json({ account: saved });
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
       return;
     }
     res.json({ account: updated });
@@ -1233,18 +1468,53 @@ async function startServer(): Promise<void> {
     const fileName =
       typeof obj.fileName === 'string' && obj.fileName.trim()
         ? obj.fileName.trim().slice(0, 120)
-        : 'klip-video.mp4';
+        : 'klip-template';
     const byteSize =
       typeof obj.byteSize === 'number' && obj.byteSize >= 0 ? obj.byteSize : 0;
     const durationSec =
       typeof obj.durationSec === 'number' && obj.durationSec > 0
         ? obj.durationSec
         : undefined;
+    const mediaType = inferClipMediaType({
+      mediaUrl,
+      fileName,
+      mediaType:
+        obj.mediaType === 'image' || obj.mediaType === 'video'
+          ? obj.mediaType
+          : undefined,
+    });
     return {
       mediaUrl,
       fileName,
       byteSize,
+      mediaType,
       durationSec,
+    };
+  }
+
+  function sanitizeOverlayImage(raw: unknown): TemplateOverlayImage | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const mediaUrl =
+      typeof obj.mediaUrl === 'string'
+        ? sanitizeMediaOrExternalUrl(obj.mediaUrl)
+        : null;
+    if (!mediaUrl) return null;
+    const fileName =
+      typeof obj.fileName === 'string' && obj.fileName.trim()
+        ? obj.fileName.trim().slice(0, 120)
+        : 'gambar-tempel.png';
+    const byteSize =
+      typeof obj.byteSize === 'number' && obj.byteSize >= 0 ? obj.byteSize : 0;
+    const position =
+      typeof obj.position === 'string' && isTemplateOverlayPosition(obj.position)
+        ? obj.position
+        : 'top-left';
+    return {
+      mediaUrl,
+      fileName,
+      byteSize,
+      position,
     };
   }
 
@@ -1315,6 +1585,12 @@ async function startServer(): Promise<void> {
           : body.outroClip !== undefined
             ? sanitizeClipSlot(body.outroClip)
             : existing?.outroClip ?? null,
+      overlayImage:
+        body.overlayImage === null
+          ? null
+          : body.overlayImage !== undefined
+            ? sanitizeOverlayImage(body.overlayImage)
+            : existing?.overlayImage ?? null,
       isDefault: existing?.isDefault,
       updatedAt: new Date().toISOString(),
     };
@@ -1396,6 +1672,15 @@ async function startServer(): Promise<void> {
       typeof body.outroMediaUrl === 'string'
         ? body.outroMediaUrl.trim()
         : template?.outroClip?.mediaUrl || '';
+    const overlayImageUrl =
+      typeof body.overlayImageUrl === 'string'
+        ? body.overlayImageUrl.trim()
+        : template?.overlayImage?.mediaUrl || '';
+    const overlayPosition =
+      typeof body.overlayPosition === 'string' &&
+      isTemplateOverlayPosition(body.overlayPosition)
+        ? body.overlayPosition
+        : template?.overlayImage?.position || 'top-left';
 
     const aspectRatio =
       typeof body.aspectRatio === 'string' &&
@@ -1418,6 +1703,8 @@ async function startServer(): Promise<void> {
         introMediaUrl,
         mainMediaUrl,
         outroMediaUrl,
+        overlayImageUrl,
+        overlayPosition,
         aspectRatio,
         watermarkHandle,
         watermarkPosition,

@@ -68,25 +68,9 @@ export function getChunksDir(): string {
 
 function createInitialWorkspaceDatabase(): PersistedDatabase {
   const now = new Date().toISOString();
-  const accounts: Partial<Record<PlatformId, StoredAccountRecord>> = {};
-  for (const platform of PLATFORM_ORDER) {
-    const spec = PLATFORM_SPECS[platform];
-    accounts[platform] = {
-      id: `acc_${platform}_${crypto.randomBytes(4).toString('hex')}`,
-      platform,
-      handle: spec.defaultSandboxHandle,
-      displayName: spec.defaultSandboxName,
-      profileUrl: buildProfileUrl(platform, spec.defaultSandboxHandle),
-      connectionMode: 'sandbox',
-      autoSelectByDefault: true,
-      connectedAt: now,
-      lastSyncedAt: now,
-      scopes: spec.scopes,
-    };
-  }
   const templates = createDefaultVideoTemplates();
   return {
-    accounts,
+    accounts: {},
     posts: [],
     templates,
     activeTemplateId: templates[0].id,
@@ -96,6 +80,24 @@ function createInitialWorkspaceDatabase(): PersistedDatabase {
       updatedAt: now,
     },
   };
+}
+
+function filterVerifiedAccounts(
+  rawAccounts: unknown
+): Partial<Record<PlatformId, StoredAccountRecord>> {
+  if (!rawAccounts || typeof rawAccounts !== 'object' || Array.isArray(rawAccounts)) {
+    return {};
+  }
+  const verified: Partial<Record<PlatformId, StoredAccountRecord>> = {};
+  for (const platform of PLATFORM_ORDER) {
+    const candidate = (rawAccounts as Record<string, unknown>)[platform] as
+      | StoredAccountRecord
+      | undefined;
+    if (candidate && candidate.authVerified === true) {
+      verified[platform] = candidate;
+    }
+  }
+  return verified;
 }
 
 function readDatabase(): PersistedDatabase {
@@ -123,6 +125,7 @@ function readDatabase(): PersistedDatabase {
       templates.some((t) => t.id === parsed.activeTemplateId)
         ? parsed.activeTemplateId
         : templates[0].id;
+    const accounts = filterVerifiedAccounts(parsed.accounts);
     const unifiedHub: UnifiedSocialHub =
       parsed.unifiedHub &&
       typeof parsed.unifiedHub === 'object' &&
@@ -132,12 +135,12 @@ function readDatabase(): PersistedDatabase {
             masterName: 'Higayon Studio',
             slug: buildUnifiedHubSlug(
               'Higayon Studio',
-              parsed.accounts?.youtube?.handle || '@higayon'
+              accounts.youtube?.handle || '@higayon'
             ),
             updatedAt: new Date().toISOString(),
           };
     return {
-      accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
+      accounts,
       posts: Array.isArray(parsed.posts) ? parsed.posts : [],
       templates,
       activeTemplateId,

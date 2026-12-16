@@ -13,10 +13,13 @@ import {
   computeWorkspaceMetrics,
   createDefaultVideoTemplates,
   filterLinkedPosts,
+  findMissingLoginPlatforms,
   formatByteSize,
   formatHttpFailureMessage,
   getMediaDeliveryLabel,
   getTemplateResolution,
+  inferClipMediaType,
+  isAccountLoggedIn,
   isRealOAuthCredentialValue,
   normalizeExternalUrlInput,
   normalizeHandle,
@@ -29,6 +32,7 @@ import {
   sanitizeExternalUrl,
   sanitizePlatformOverrides,
   shouldAutoComposeTemplateOnUpload,
+  validateAccountLoginInput,
   validateMediaUpload,
   validatePostForPlatforms,
   validateVideoTemplate,
@@ -141,6 +145,8 @@ test('validatePostForPlatforms catches X 280-char limit and missing connection',
       connectedAt: '2026-12-05T00:00:00.000Z',
       lastSyncedAt: '2026-12-05T00:00:00.000Z',
       scopes: ['tweet.write'],
+      authVerified: true,
+      loginIdentifier: 'studio@higayon.id',
     },
   ];
 
@@ -148,6 +154,7 @@ test('validatePostForPlatforms catches X 280-char limit and missing connection',
   assert.equal(result.valid, false);
   assert.equal(result.perPlatform.x.ready, false);
   assert.equal(result.perPlatform.threads.ready, false);
+  assert.match(result.perPlatform.threads.errors[0], /wajib login/i);
 });
 
 test('buildLinkedPostUrl binds published content directly to account handle', () => {
@@ -393,6 +400,8 @@ test('single upload validates across all 6 connected accounts simultaneously', (
     connectedAt: '2026-12-16T00:00:00.000Z',
     lastSyncedAt: '2026-12-16T00:00:00.000Z',
     scopes: [],
+    authVerified: true,
+    loginIdentifier: 'admin@higayon.id',
   }));
 
   const postWithOneUpload: MasterPostInput = {
@@ -466,4 +475,76 @@ test('parseAndLinkSocialAddresses unites all 6 social URLs into one hub cleanly'
     facebook: 'a',
   });
   assert.equal(unsafeUrl.valid, false);
+});
+
+test('mandatory login helpers and template image/overlay helpers behave accurately', () => {
+  assert.equal(validateAccountLoginInput({ loginIdentifier: 'ab', password: '1234' }).valid, false);
+  assert.equal(validateAccountLoginInput({ loginIdentifier: 'user@higayon.id', password: '12' }).valid, false);
+  assert.deepEqual(
+    validateAccountLoginInput({ loginIdentifier: ' user@higayon.id ', password: 'secret12' }),
+    { valid: true, loginIdentifier: 'user@higayon.id' }
+  );
+
+  const partialAccounts: ConnectedAccount[] = [
+    {
+      id: '1',
+      platform: 'youtube',
+      handle: '@higayon',
+      displayName: 'Higayon',
+      profileUrl: 'https://www.youtube.com/@higayon',
+      connectionMode: 'sandbox',
+      autoSelectByDefault: true,
+      connectedAt: '2026-12-16T00:00:00Z',
+      lastSyncedAt: '2026-12-16T00:00:00Z',
+      scopes: [],
+      authVerified: true,
+    },
+    {
+      id: '2',
+      platform: 'instagram',
+      handle: '@higayon',
+      displayName: 'Higayon',
+      profileUrl: 'https://www.instagram.com/higayon/',
+      connectionMode: 'sandbox',
+      autoSelectByDefault: true,
+      connectedAt: '2026-12-16T00:00:00Z',
+      lastSyncedAt: '2026-12-16T00:00:00Z',
+      scopes: [],
+      authVerified: false,
+    },
+  ];
+  assert.equal(isAccountLoggedIn(partialAccounts[0]), true);
+  assert.equal(isAccountLoggedIn(partialAccounts[1]), false);
+  assert.deepEqual(findMissingLoginPlatforms(partialAccounts), [
+    'instagram',
+    'tiktok',
+    'threads',
+    'x',
+    'facebook',
+  ]);
+
+  assert.equal(
+    inferClipMediaType({ mediaUrl: '/src/assets/images/campaign_sample_visual_1796472482704.jpg', fileName: 'sample.jpg' }),
+    'image'
+  );
+  assert.equal(
+    inferClipMediaType({ mediaUrl: '/api/media/clip.mp4', fileName: 'clip.mp4' }),
+    'video'
+  );
+
+  const templates = createDefaultVideoTemplates();
+  const withOverlay = {
+    ...templates[0],
+    overlayImage: {
+      mediaUrl: '/src/assets/images/creator_workspace_avatar_1796472482928.jpg',
+      fileName: 'logo.jpg',
+      byteSize: 0,
+      position: 'top-right' as const,
+    },
+  };
+  assert.equal(validateVideoTemplate(withOverlay).valid, true);
+  assert.equal(shouldAutoComposeTemplateOnUpload(withOverlay, true, 'video'), true);
+  const summary = buildTemplateTimelineSummary(withOverlay, true);
+  assert.equal(summary.canAssemble, true);
+  assert.match(summary.stages[1].detail, /logo\.jpg/);
 });

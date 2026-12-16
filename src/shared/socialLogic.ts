@@ -43,6 +43,36 @@ export interface ConnectedAccount {
   connectedAt: string;
   lastSyncedAt: string;
   scopes: string[];
+  authVerified?: boolean;
+  loginIdentifier?: string;
+  loggedInAt?: string;
+}
+
+export function isAccountLoggedIn(
+  account: ConnectedAccount | null | undefined
+): boolean {
+  return Boolean(account && account.authVerified === true);
+}
+
+export function validateAccountLoginInput(payload: {
+  loginIdentifier?: string;
+  password?: string;
+}): { valid: true; loginIdentifier: string } | { valid: false; error: string } {
+  const identifier = (payload.loginIdentifier ?? '').trim();
+  const password = payload.password ?? '';
+  if (identifier.length < 3) {
+    return {
+      valid: false,
+      error: 'Masukkan email, username, atau nomor HP login akun media sosial (minimal 3 karakter).',
+    };
+  }
+  if (password.trim().length < 4) {
+    return {
+      valid: false,
+      error: 'Masukkan kata sandi akun media sosial (minimal 4 karakter) untuk verifikasi login.',
+    };
+  }
+  return { valid: true, loginIdentifier: identifier.slice(0, 120) };
 }
 
 export interface PlatformPostLink {
@@ -456,7 +486,7 @@ export function formatHttpFailureMessage(
     return (parsedBody as { error: string }).error.trim();
   }
   if (status === 401 || status === 403) {
-    return 'Akses permintaan ditolak sementara. Silakan muat ulang halaman lalu coba kembali.';
+    return 'Login atau akses akun diperlukan terlebih dahulu. Silakan login lalu coba kembali.';
   }
   if (status === 404) {
     return 'Layanan yang diminta tidak ditemukan di server. Silakan muat ulang aplikasi.';
@@ -687,7 +717,7 @@ export function validatePostForPlatforms(
   }
 
   if (selectedPlatforms.length === 0) {
-    globalErrors.push('Pilih minimal 1 akun media sosial terhubung sebagai target publikasi.');
+    globalErrors.push('Pilih minimal 1 akun media sosial yang sudah login sebagai target publikasi.');
   }
 
   if (input.linkUrl.trim() && !sanitizeExternalUrl(input.linkUrl)) {
@@ -718,8 +748,9 @@ export function validatePostForPlatforms(
     const warnings: string[] = [];
 
     if (isSelected) {
-      if (!connectedMap.has(platform)) {
-        errors.push(`Akun ${spec.name} belum terhubung.`);
+      const account = connectedMap.get(platform);
+      if (!account || !isAccountLoggedIn(account)) {
+        errors.push(`Akun ${spec.name} wajib login terlebih dahulu sebelum posting.`);
       }
       if (charCount > charLimit) {
         errors.push(
@@ -845,12 +876,27 @@ export type VideoWatermarkPosition =
   | 'bottom-left'
   | 'none';
 
+export type TemplateOverlayPosition =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'center';
+
 export interface VideoClipSlot {
   mediaUrl: string;
   fileName: string;
   byteSize: number;
+  mediaType?: 'image' | 'video';
   durationSec?: number;
   driveMedia?: DriveMediaLink | null;
+}
+
+export interface TemplateOverlayImage {
+  mediaUrl: string;
+  fileName: string;
+  byteSize: number;
+  position: TemplateOverlayPosition;
 }
 
 export interface VideoTemplateConfig {
@@ -866,8 +912,44 @@ export interface VideoTemplateConfig {
   outroSubtitle: string;
   introClip: VideoClipSlot | null;
   outroClip: VideoClipSlot | null;
+  overlayImage?: TemplateOverlayImage | null;
   isDefault?: boolean;
   updatedAt: string;
+}
+
+export function isTemplateOverlayPosition(
+  value: string
+): value is TemplateOverlayPosition {
+  return (
+    value === 'top-left' ||
+    value === 'top-right' ||
+    value === 'bottom-left' ||
+    value === 'bottom-right' ||
+    value === 'center'
+  );
+}
+
+export function inferClipMediaType(
+  slot: Pick<VideoClipSlot, 'mediaUrl' | 'fileName' | 'mediaType'> | null | undefined
+): 'image' | 'video' {
+  if (!slot) return 'video';
+  if (slot.mediaType === 'image' || slot.mediaType === 'video') {
+    return slot.mediaType;
+  }
+  const probe = `${slot.mediaUrl} ${slot.fileName}`.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif)(\?|#|$|\s)/i.test(probe)) {
+    return 'image';
+  }
+  return 'video';
+}
+
+export function findMissingLoginPlatforms(
+  accounts: ConnectedAccount[]
+): PlatformId[] {
+  const loggedInSet = new Set(
+    accounts.filter((a) => isAccountLoggedIn(a)).map((a) => a.platform)
+  );
+  return PLATFORM_ORDER.filter((platform) => !loggedInSet.has(platform));
 }
 
 export const DEFAULT_TEMPLATE_HANDLE = '@higayon';
@@ -996,6 +1078,7 @@ export function createDefaultVideoTemplates(): VideoTemplateConfig[] {
       outroSubtitle: 'Ikuti terus pembaruan kami di @higayon',
       introClip: null,
       outroClip: null,
+      overlayImage: null,
       isDefault: true,
       updatedAt: now,
     },
@@ -1012,6 +1095,7 @@ export function createDefaultVideoTemplates(): VideoTemplateConfig[] {
       outroSubtitle: 'Temukan konten lainnya bersama @higayon',
       introClip: null,
       outroClip: null,
+      overlayImage: null,
       updatedAt: now,
     },
     {
@@ -1027,6 +1111,7 @@ export function createDefaultVideoTemplates(): VideoTemplateConfig[] {
       outroSubtitle: 'Terhubung resmi dengan @higayon',
       introClip: null,
       outroClip: null,
+      overlayImage: null,
       updatedAt: now,
     },
   ];
@@ -1047,10 +1132,13 @@ export function validateVideoTemplate(
     return { valid: false, error: 'Handle watermark maksimal 40 karakter.' };
   }
   if (tpl.introClip?.mediaUrl && !sanitizeMediaOrExternalUrl(tpl.introClip.mediaUrl)) {
-    return { valid: false, error: 'URL video pembuka (intro) tidak valid.' };
+    return { valid: false, error: 'URL media pembuka (intro) tidak valid.' };
   }
   if (tpl.outroClip?.mediaUrl && !sanitizeMediaOrExternalUrl(tpl.outroClip.mediaUrl)) {
-    return { valid: false, error: 'URL video penutup (outro) tidak valid.' };
+    return { valid: false, error: 'URL media penutup (outro) tidak valid.' };
+  }
+  if (tpl.overlayImage?.mediaUrl && !sanitizeMediaOrExternalUrl(tpl.overlayImage.mediaUrl)) {
+    return { valid: false, error: 'URL gambar tempel/logo template tidak valid.' };
   }
   return { valid: true };
 }
@@ -1070,35 +1158,40 @@ export function buildTemplateTimelineSummary(
 } {
   const hasIntro = Boolean(tpl.introClip?.mediaUrl);
   const hasOutro = Boolean(tpl.outroClip?.mediaUrl);
+  const hasOverlay = Boolean(tpl.overlayImage?.mediaUrl);
   const stages = [
     {
       key: 'intro' as const,
-      label: '01. Video Pembuka (Intro)',
+      label: '01. Pembuka (Gambar / Video)',
       ready: hasIntro,
       detail: hasIntro
-        ? tpl.introClip!.fileName
-        : `Opsional · Belum ada klip pembuka`,
+        ? `${inferClipMediaType(tpl.introClip) === 'image' ? 'Gambar' : 'Video'} · ${tpl.introClip!.fileName}`
+        : `Opsional · Belum ada gambar/video pembuka`,
     },
     {
       key: 'main' as const,
       label: '02. Video Konten Utama',
       ready: hasMainVideo,
       detail: hasMainVideo
-        ? 'Video utama siap digabungkan'
-        : 'Unggah video utama di Studio Posting',
+        ? hasOverlay
+          ? `Video utama siap + gambar tempel ${tpl.overlayImage!.fileName}`
+          : 'Video utama siap digabungkan'
+        : 'Unggah video utama di editor template atau Studio Posting',
     },
     {
       key: 'outro' as const,
-      label: `03. Video Penutup (${tpl.brandHandle})`,
+      label: `03. Penutup (${tpl.brandHandle})`,
       ready: hasOutro,
       detail: hasOutro
-        ? tpl.outroClip!.fileName
+        ? `${inferClipMediaType(tpl.outroClip) === 'image' ? 'Gambar' : 'Video'} · ${tpl.outroClip!.fileName}`
         : `Opsional · Penutup akhir ${tpl.brandHandle}`,
     },
   ];
   const readyClipsCount =
     (hasIntro ? 1 : 0) + (hasMainVideo ? 1 : 0) + (hasOutro ? 1 : 0);
-  const canAssemble = hasMainVideo && (hasIntro || hasOutro || tpl.watermarkPosition !== 'none');
+  const canAssemble =
+    hasMainVideo &&
+    (hasIntro || hasOutro || hasOverlay || tpl.watermarkPosition !== 'none');
 
   return {
     stages,
@@ -1115,7 +1208,11 @@ export function shouldAutoComposeTemplateOnUpload(
   if (!autoApplyEnabled || mediaType !== 'video' || !tpl) {
     return false;
   }
-  return Boolean(tpl.introClip?.mediaUrl || tpl.outroClip?.mediaUrl);
+  return Boolean(
+    tpl.introClip?.mediaUrl ||
+      tpl.outroClip?.mediaUrl ||
+      tpl.overlayImage?.mediaUrl
+  );
 }
 
 export interface UnifiedSocialHub {
