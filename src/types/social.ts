@@ -2,6 +2,7 @@ import type {
   ConnectedAccount,
   CrossPostRecord,
   PlatformId,
+  VideoTemplateConfig,
 } from '../shared/socialLogic';
 
 export interface PlatformOAuthConfigStatus {
@@ -26,5 +27,7 @@ export interface WorkspaceStateResponse {
   platformsConfigStatus: Record<PlatformId, PlatformOAuthConfigStatus>;
   accounts: ConnectedAccount[];
   posts: CrossPostRecord[];
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
   metrics: WorkspaceMetrics;
 }

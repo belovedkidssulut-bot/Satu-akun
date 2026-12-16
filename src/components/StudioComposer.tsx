@@ -2,6 +2,7 @@ import {
   AlertCircle,
   CalendarClock,
   CheckCircle2,
+  Clapperboard,
   ExternalLink,
   Film,
   HardDrive,
@@ -11,6 +12,7 @@ import {
   SlidersHorizontal,
   Trash2,
   Upload,
+  Wand2,
 } from 'lucide-react';
 import {
   useEffect,
@@ -27,13 +29,12 @@ import {
   PLATFORM_ORDER,
   PLATFORM_SPECS,
   buildAutoFitOverrides,
+  buildTemplateTimelineSummary,
   composePlatformPayload,
   formatByteSize,
-  formatHttpFailureMessage,
   getMediaDeliveryLabel,
   normalizeExternalUrlInput,
-  parseJsonTextSafe,
-  validateMediaUpload,
+  shouldAutoComposeTemplateOnUpload,
   validatePostForPlatforms,
   type ConnectedAccount,
   type ContentFormat,
@@ -41,8 +42,15 @@ import {
   type DriveMediaLink,
   type MasterPostInput,
   type PlatformId,
+  type VideoClipSlot,
+  type VideoTemplateConfig,
 } from '../shared/socialLogic';
 import { apiRequest } from '../utils/api';
+import {
+  abortChunkedUpload,
+  uploadMediaFileChunked,
+  type UploadProgressState,
+} from '../utils/mediaUpload';
 import { BroadcastTopology } from './BroadcastTopology';
 import { GoogleDriveModal } from './GoogleDriveModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -51,11 +59,20 @@ import { PlatformPreviewFrame } from './PlatformPreviewFrame';
 
 interface StudioComposerProps {
   accounts: ConnectedAccount[];
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
   isOnline?: boolean;
   drive: GoogleDriveState;
   onOpenConnectModal: (platform: PlatformId) => void;
   onConnectAllSandbox: () => Promise<void>;
   onPostPublished: (post: CrossPostRecord) => void;
+  onSelectActiveTemplate: (templateId: string) => Promise<void>;
+  onTemplatesUpdated: (payload: {
+    templates: VideoTemplateConfig[];
+    activeTemplateId: string;
+  }) => void;
+  onOpenTemplateStudio: () => void;
+  onOpenAccountsHub?: () => void;
   onViewHistory?: () => void;
   connectingAll: boolean;
 }
@@ -98,11 +115,17 @@ const CAMPAIGN_PRESETS: Array<{
 
 export function StudioComposer({
   accounts,
+  templates,
+  activeTemplateId,
   isOnline = true,
   drive,
   onOpenConnectModal,
   onConnectAllSandbox,
   onPostPublished,
+  onSelectActiveTemplate,
+  onTemplatesUpdated,
+  onOpenTemplateStudio,
+  onOpenAccountsHub,
   onViewHistory,
   connectingAll,
 }: StudioComposerProps) {
@@ -132,19 +155,35 @@ export function StudioComposer({
   const [previewPlatform, setPreviewPlatform] = useState<PlatformId>('youtube');
   const [selectedPlatforms, setSelectedPlatforms] = useState<PlatformId[]>([]);
   const [uploadingMedia, setUploadingMedia] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<{
-    loaded: number;
-    total: number;
-    percent: number;
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [showVideoTemplatePanel, setShowVideoTemplatePanel] = useState(true);
+  const [autoApplyTemplateOnUpload, setAutoApplyTemplateOnUpload] = useState(true);
+  const [rawMainVideo, setRawMainVideo] = useState<{
+    mediaUrl: string;
+    fileName: string;
+    byteSize: number;
   } | null>(null);
+  const [templateSlotUploading, setTemplateSlotUploading] = useState<'intro' | 'outro' | null>(null);
+  const [composingTemplateVideo, setComposingTemplateVideo] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [lastPublishedResult, setLastPublishedResult] =
     useState<CrossPostRecord | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const introSlotInputRef = useRef<HTMLInputElement | null>(null);
+  const outroSlotInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbortRef = useRef<{ controller: AbortController; uploadId?: string } | null>(null);
   const previousConnectedRef = useRef<Set<PlatformId>>(new Set());
+
+  const activeTemplate = useMemo(
+    () =>
+      templates.find((t) => t.id === activeTemplateId) ??
+      templates[0] ??
+      null,
+    [templates, activeTemplateId]
+  );
 
   const accountMap = useMemo(() => {
     const map = new Map<PlatformId, ConnectedAccount>();
@@ -226,6 +265,22 @@ export function StudioComposer({
     setSelectedPlatforms([]);
   };
 
+  const allSixConnected = accounts.length === PLATFORM_ORDER.length;
+  const allSixSelected =
+    allSixConnected &&
+    PLATFORM_ORDER.every((p) => selectedPlatforms.includes(p));
+
+  const handleToggleSendToAllSocial = async (checked: boolean) => {
+    if (!checked) {
+      clearSelection();
+      return;
+    }
+    if (!allSixConnected) {
+      await onConnectAllSandbox();
+    }
+    setSelectedPlatforms([...PLATFORM_ORDER]);
+  };
+
   const applyPreset = (presetId: string) => {
     const found = CAMPAIGN_PRESETS.find((p) => p.id === presetId);
     if (!found) return;
@@ -276,206 +331,119 @@ export function StudioComposer({
   };
 
   const cancelCurrentUpload = () => {
-    const active = uploadAbortRef.current;
-    if (!active) return;
-    active.controller.abort();
-    if (active.uploadId) {
-      void fetch(`/api/media/upload-abort/${encodeURIComponent(active.uploadId)}`, {
-        method: 'DELETE',
-        headers: { 'X-Requested-With': 'SatukanPost' },
-      }).catch(() => {});
+    abortChunkedUpload(uploadAbortRef.current);
+  };
+
+  const runTemplateMerge = async (
+    targetMainVideoUrl: string,
+    templateOverride?: VideoTemplateConfig
+  ): Promise<{ mediaUrl: string; fileName: string } | null> => {
+    const tpl = templateOverride ?? activeTemplate;
+    if (!tpl) return null;
+    setFormError(null);
+    setTemplateNotice(null);
+    setComposingTemplateVideo(true);
+    try {
+      const rendered = await apiRequest<{
+        mediaUrl: string;
+        mediaType: 'video';
+        byteSize: number;
+        durationSec: number;
+        segmentsUsed: Array<'intro' | 'main' | 'outro'>;
+      }>('/api/templates/compose-video', {
+        method: 'POST',
+        body: JSON.stringify({
+          templateId: tpl.id,
+          introMediaUrl: tpl.introClip?.mediaUrl || '',
+          mainMediaUrl: targetMainVideoUrl,
+          outroMediaUrl: tpl.outroClip?.mediaUrl || '',
+          aspectRatio: tpl.aspectRatio,
+          watermarkHandle: tpl.brandHandle,
+          watermarkPosition: tpl.watermarkPosition,
+        }),
+      });
+      const slug = tpl.brandHandle.replace(/^@+/, '') || 'higayon';
+      const mergedFileName = `${slug}-gabungan-${tpl.aspectRatio.replace(':', 'x')}.mp4`;
+      setMediaUrl(rendered.mediaUrl);
+      setMediaType('video');
+      setMediaUrlInput(rendered.mediaUrl);
+      setMediaFileInfo({
+        name: mergedFileName,
+        byteSize: rendered.byteSize,
+      });
+      if (format === 'feed') {
+        setFormat('short_video');
+      }
+      setTemplateNotice(
+        `Video final (${rendered.segmentsUsed.map((s) => (s === 'intro' ? 'Pembuka' : s === 'main' ? 'Utama' : `Penutup ${tpl.brandHandle}`)).join(' → ')}) berdurasi ${rendered.durationSec.toFixed(1)} dtk siap diposting ke 6 akun.`
+      );
+      return { mediaUrl: rendered.mediaUrl, fileName: mergedFileName };
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal menggabungkan video pembuka, utama, dan penutup.'
+      );
+      return null;
+    } finally {
+      setComposingTemplateVideo(false);
     }
   };
 
   const uploadMediaFile = async (file: File) => {
     setFormError(null);
-    const inferredMime =
-      file.type ||
-      (/\.(mp4)$/i.test(file.name)
-        ? 'video/mp4'
-        : /\.(webm)$/i.test(file.name)
-          ? 'video/webm'
-          : /\.(mov)$/i.test(file.name)
-            ? 'video/quicktime'
-            : /\.(png)$/i.test(file.name)
-              ? 'image/png'
-              : /\.(jpe?g)$/i.test(file.name)
-                ? 'image/jpeg'
-                : /\.(webp)$/i.test(file.name)
-                  ? 'image/webp'
-                  : /\.(gif)$/i.test(file.name)
-                    ? 'image/gif'
-                    : '');
-
-    const check = validateMediaUpload(inferredMime, file.size);
-    if (!check.valid) {
-      setFormError(check.error);
-      return;
-    }
-
-    const controller = new AbortController();
-    uploadAbortRef.current = { controller };
+    setTemplateNotice(null);
     setUploadingMedia(true);
-    setUploadProgress({ loaded: 0, total: file.size, percent: 0 });
     setDriveMedia(null);
-
     try {
-      const initRes = await fetch('/api/media/upload-init', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'SatukanPost',
+      const payload = await uploadMediaFileChunked(file, {
+        onProgress: setUploadProgress,
+        onSessionReady: (handle) => {
+          uploadAbortRef.current = handle;
         },
-        body: JSON.stringify({
-          mimeType: inferredMime,
-          totalBytes: file.size,
-        }),
-        signal: controller.signal,
       });
-      const initData = parseJsonTextSafe(await initRes.text()) as {
-        uploadId?: string;
-        chunkSize?: number;
-        error?: string;
-      } | null;
-      if (!initRes.ok || !initData?.uploadId) {
-        throw new Error(
-          formatHttpFailureMessage(
-            initRes.status,
-            initData,
-            'Gagal memulai unggahan media.'
-          )
-        );
-      }
-
-      const uploadId = initData.uploadId;
-      uploadAbortRef.current.uploadId = uploadId;
-      const chunkSize = Math.min(initData.chunkSize ?? 2 * 1024 * 1024, 2 * 1024 * 1024);
-      let offset = 0;
-
-      while (offset < file.size) {
-        const end = Math.min(offset + chunkSize, file.size);
-        const chunkBlob = file.slice(offset, end);
-
-        let chunkOk = false;
-        let lastChunkError: Error | null = null;
-        for (let attempt = 1; attempt <= 3; attempt += 1) {
-          try {
-            const chunkRes = await fetch(
-              `/api/media/upload-chunk/${encodeURIComponent(uploadId)}`,
-              {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                  Accept: 'application/json',
-                  'X-Requested-With': 'SatukanPost',
-                  'X-Chunk-Offset': String(offset),
-                  'Content-Type': 'application/octet-stream',
-                },
-                body: chunkBlob,
-                signal: controller.signal,
-              }
-            );
-            const chunkData = parseJsonTextSafe(await chunkRes.text()) as {
-              error?: string;
-            } | null;
-            if (!chunkRes.ok) {
-              if (attempt < 3 && (chunkRes.status === 502 || chunkRes.status === 503 || chunkRes.status === 504)) {
-                await new Promise((r) => setTimeout(r, 400 * attempt));
-                continue;
-              }
-              throw new Error(
-                formatHttpFailureMessage(
-                  chunkRes.status,
-                  chunkData,
-                  'Gagal mengunggah potongan media.'
-                )
-              );
-            }
-            chunkOk = true;
-            break;
-          } catch (chunkErr) {
-            if (chunkErr instanceof DOMException && chunkErr.name === 'AbortError') {
-              throw chunkErr;
-            }
-            const isNetErr =
-              chunkErr instanceof TypeError ||
-              (chunkErr instanceof Error && /failed to fetch|networkerror|load failed/i.test(chunkErr.message));
-            if (isNetErr && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 400 * attempt));
-              continue;
-            }
-            lastChunkError =
-              chunkErr instanceof Error
-                ? chunkErr
-                : new Error('Gagal mengunggah potongan media.');
-            break;
-          }
-        }
-        if (!chunkOk) {
-          throw lastChunkError ?? new Error('Gagal mengunggah potongan media.');
-        }
-
-        offset = end;
-        setUploadProgress({
-          loaded: offset,
-          total: file.size,
-          percent: Math.min(99, Math.round((offset / file.size) * 100)),
-        });
-      }
-
-      const completeRes = await fetch(
-        `/api/media/upload-complete/${encodeURIComponent(uploadId)}`,
-        {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'SatukanPost',
-          },
-          body: JSON.stringify({}),
-          signal: controller.signal,
-        }
-      );
-      const payload = parseJsonTextSafe(await completeRes.text()) as {
-        mediaUrl?: string;
-        mediaType?: 'image' | 'video';
-        byteSize?: number;
-        error?: string;
-      } | null;
-      if (!completeRes.ok || !payload?.mediaUrl || !payload?.mediaType) {
-        throw new Error(
-          formatHttpFailureMessage(
-            completeRes.status,
-            payload,
-            'Unggah media gagal.'
-          )
-        );
-      }
-
-      setUploadProgress({ loaded: file.size, total: file.size, percent: 100 });
       setMediaUrl(payload.mediaUrl);
       setMediaType(payload.mediaType);
       setMediaUrlInput(payload.mediaUrl);
       setMediaFileInfo({
-        name: file.name,
-        byteSize: payload.byteSize ?? file.size,
+        name: payload.fileName,
+        byteSize: payload.byteSize,
       });
-      if (payload.mediaType === 'video' && format === 'feed') {
-        setFormat('short_video');
+      if (payload.mediaType === 'video') {
+        setRawMainVideo({
+          mediaUrl: payload.mediaUrl,
+          fileName: payload.fileName,
+          byteSize: payload.byteSize,
+        });
+        if (format === 'feed') {
+          setFormat('short_video');
+        }
+      } else {
+        setRawMainVideo(null);
+      }
+
+      let finalMediaUrl = payload.mediaUrl;
+      let finalFileName = payload.fileName;
+
+      if (
+        shouldAutoComposeTemplateOnUpload(
+          activeTemplate,
+          autoApplyTemplateOnUpload,
+          payload.mediaType
+        )
+      ) {
+        const merged = await runTemplateMerge(payload.mediaUrl);
+        if (merged) {
+          finalMediaUrl = merged.mediaUrl;
+          finalFileName = merged.fileName;
+        }
       }
 
       if (drive.accessToken && autoBackupToDrive) {
-        await saveAttachedToDrive(payload.mediaUrl, file.name);
+        await saveAttachedToDrive(finalMediaUrl, finalFileName);
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setFormError('Unggahan media dibatalkan.');
-      } else {
-        setFormError(err instanceof Error ? err.message : 'Unggah media gagal.');
-      }
+      setFormError(err instanceof Error ? err.message : 'Unggah media gagal.');
     } finally {
       uploadAbortRef.current = null;
       setUploadingMedia(false);
@@ -484,6 +452,116 @@ export function StudioComposer({
         fileInputRef.current.value = '';
       }
     }
+  };
+
+  const handleUploadTemplateClip = async (
+    slot: 'intro' | 'outro',
+    e: ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !activeTemplate) return;
+    setFormError(null);
+    setTemplateNotice(null);
+    setTemplateSlotUploading(slot);
+    try {
+      const uploaded = await uploadMediaFileChunked(file, { onlyVideo: true });
+      const clip: VideoClipSlot = {
+        mediaUrl: uploaded.mediaUrl,
+        fileName: uploaded.fileName,
+        byteSize: uploaded.byteSize,
+      };
+      const updated = {
+        ...activeTemplate,
+        introClip: slot === 'intro' ? clip : activeTemplate.introClip,
+        outroClip: slot === 'outro' ? clip : activeTemplate.outroClip,
+      };
+      const res = await apiRequest<{
+        templates: VideoTemplateConfig[];
+        activeTemplateId: string;
+      }>('/api/templates', {
+        method: 'POST',
+        body: JSON.stringify({ ...updated, activate: true }),
+      });
+      onTemplatesUpdated(res);
+      setTemplateNotice(
+        `Video ${slot === 'intro' ? 'pembuka' : 'penutup akhir'} (${uploaded.fileName}) berhasil dipasang ke template ${activeTemplate.brandHandle}.`
+      );
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Gagal mengunggah video template.');
+    } finally {
+      setTemplateSlotUploading(null);
+      if (slot === 'intro' && introSlotInputRef.current) introSlotInputRef.current.value = '';
+      if (slot === 'outro' && outroSlotInputRef.current) outroSlotInputRef.current.value = '';
+    }
+  };
+
+  const handleGenerateInlineBumper = async (slot: 'intro' | 'outro') => {
+    if (!activeTemplate) return;
+    setFormError(null);
+    setTemplateNotice(null);
+    setTemplateSlotUploading(slot);
+    try {
+      const generated = await apiRequest<{ clip: VideoClipSlot }>(
+        '/api/templates/generate-bumper',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            kind: slot,
+            brandHandle: activeTemplate.brandHandle,
+            titleText:
+              slot === 'intro' ? activeTemplate.introTitle : activeTemplate.outroTitle,
+            subtitleText:
+              slot === 'intro'
+                ? activeTemplate.introSubtitle
+                : activeTemplate.outroSubtitle,
+            theme: activeTemplate.theme,
+            aspectRatio: activeTemplate.aspectRatio,
+          }),
+        }
+      );
+      const updated = {
+        ...activeTemplate,
+        introClip: slot === 'intro' ? generated.clip : activeTemplate.introClip,
+        outroClip: slot === 'outro' ? generated.clip : activeTemplate.outroClip,
+      };
+      const res = await apiRequest<{
+        templates: VideoTemplateConfig[];
+        activeTemplateId: string;
+      }>('/api/templates', {
+        method: 'POST',
+        body: JSON.stringify({ ...updated, activate: true }),
+      });
+      onTemplatesUpdated(res);
+      setTemplateNotice(
+        `Klip ${slot === 'intro' ? 'pembuka' : 'penutup akhir'} ${activeTemplate.brandHandle} siap digabungkan.`
+      );
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Gagal membuat klip template.');
+    } finally {
+      setTemplateSlotUploading(null);
+    }
+  };
+
+  const handleComposeTemplateVideo = async () => {
+    if (!activeTemplate) return;
+    const sourceMainUrl =
+      rawMainVideo?.mediaUrl || (mediaType === 'video' ? mediaUrl : '');
+    const merged = await runTemplateMerge(sourceMainUrl);
+    if (merged && drive.accessToken && autoBackupToDrive) {
+      await saveAttachedToDrive(merged.mediaUrl, merged.fileName);
+    }
+  };
+
+  const handleRestoreRawVideo = () => {
+    if (!rawMainVideo) return;
+    setMediaUrl(rawMainVideo.mediaUrl);
+    setMediaType('video');
+    setMediaUrlInput(rawMainVideo.mediaUrl);
+    setMediaFileInfo({
+      name: rawMainVideo.fileName,
+      byteSize: rawMainVideo.byteSize,
+    });
+    setTemplateNotice('Dikembalikan ke video utama asli tanpa penggabungan template.');
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -553,6 +631,7 @@ export function StudioComposer({
     setMediaUrlInput(SAMPLE_MEDIA_URL);
     setMediaType('image');
     setMediaFileInfo({ name: 'studio-sample.jpg', byteSize: 0 });
+    setRawMainVideo(null);
     setDriveMedia(null);
   };
 
@@ -561,6 +640,7 @@ export function StudioComposer({
     setMediaUrlInput('');
     setMediaType('none');
     setMediaFileInfo(null);
+    setRawMainVideo(null);
     setDriveMedia(null);
   };
 
@@ -674,6 +754,8 @@ export function StudioComposer({
         publishing={publishing}
         onTogglePlatform={togglePlatform}
         onConnectAllSandbox={onConnectAllSandbox}
+        onSelectAll={selectAllConnected}
+        onOpenAccountsHub={onOpenAccountsHub}
         connectingAll={connectingAll}
       />
 
@@ -1170,6 +1252,259 @@ export function StudioComposer({
                 )}
               </div>
             )}
+
+            {activeTemplate && (
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Clapperboard className="w-4 h-4 text-[#C83E1B] shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-900 truncate">
+                        Template Pembuka &amp; Penutup ({activeTemplate.brandHandle})
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {activeTemplate.name} · {activeTemplate.aspectRatio}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowVideoTemplatePanel((v) => !v)}
+                      aria-expanded={showVideoTemplatePanel}
+                      className="text-xs font-medium text-slate-700 hover:text-slate-900 underline"
+                    >
+                      {showVideoTemplatePanel ? 'Sembunyikan' : 'Atur Pembuka & Penutup'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenTemplateStudio}
+                      className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      Desain Lengkap
+                    </button>
+                  </div>
+                </div>
+
+                {showVideoTemplatePanel && (
+                  <div className="space-y-3 pt-2 border-t border-slate-200">
+                    {templates.length > 1 && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <label
+                          htmlFor="studio-template-select"
+                          className="text-[11px] font-medium text-slate-600 whitespace-nowrap"
+                        >
+                          Pilih Desain Template:
+                        </label>
+                        <select
+                          id="studio-template-select"
+                          value={activeTemplate.id}
+                          onChange={(e) => void onSelectActiveTemplate(e.target.value)}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-[#C83E1B]"
+                        >
+                          {templates.map((tpl) => (
+                            <option key={tpl.id} value={tpl.id}>
+                              {tpl.name} ({tpl.brandHandle})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <input
+                      ref={introSlotInputRef}
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime"
+                      onChange={(e) => void handleUploadTemplateClip('intro', e)}
+                      className="hidden"
+                      aria-label="Unggah video pembuka template"
+                    />
+                    <input
+                      ref={outroSlotInputRef}
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime"
+                      onChange={(e) => void handleUploadTemplateClip('outro', e)}
+                      className="hidden"
+                      aria-label="Unggah video penutup akhir template"
+                    />
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                      <div className="p-2.5 rounded-lg border border-slate-200 bg-white space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-semibold text-slate-900">01. Pembuka</span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              activeTemplate.introClip ? 'text-emerald-700' : 'text-slate-400'
+                            }`}
+                          >
+                            {activeTemplate.introClip ? 'Siap' : 'Kosong'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {activeTemplate.introClip?.fileName || 'Belum ada video pembuka'}
+                        </p>
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={templateSlotUploading === 'intro' || composingTemplateVideo}
+                            onClick={() => introSlotInputRef.current?.click()}
+                            className="flex-1 px-2 py-1 rounded border border-slate-200 text-[11px] font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            {templateSlotUploading === 'intro' ? '...' : 'Unggah'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={templateSlotUploading === 'intro' || composingTemplateVideo}
+                            onClick={() => void handleGenerateInlineBumper('intro')}
+                            title="Buat klip pembuka otomatis"
+                            className="px-2 py-1 rounded border border-slate-200 text-[11px] font-medium text-[#C83E1B] hover:bg-orange-50 whitespace-nowrap inline-flex items-center gap-1"
+                          >
+                            <Wand2 className="w-3 h-3" aria-hidden="true" />
+                            <span>Otomatis</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg border border-slate-200 bg-white space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-semibold text-slate-900">02. Video Utama</span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              mediaType === 'video' && mediaUrl ? 'text-emerald-700' : 'text-slate-400'
+                            }`}
+                          >
+                            {mediaType === 'video' && mediaUrl ? 'Siap' : 'Kosong'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {rawMainVideo
+                            ? rawMainVideo.fileName
+                            : mediaType === 'video' && mediaUrl
+                              ? mediaFileInfo?.name || 'Video utama terlampir'
+                              : 'Unggah di atas (maks 1 GB)'}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={uploadingMedia}
+                          onClick={() => fileInputRef.current?.click()}
+                          className="w-full px-2 py-1 rounded border border-slate-200 text-[11px] font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          {mediaType === 'video' && mediaUrl ? 'Ganti Video Utama' : 'Pilih Video Utama'}
+                        </button>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg border border-slate-200 bg-white space-y-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-semibold text-slate-900 truncate">
+                            03. Penutup {activeTemplate.brandHandle}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono shrink-0 ${
+                              activeTemplate.outroClip ? 'text-emerald-700' : 'text-slate-400'
+                            }`}
+                          >
+                            {activeTemplate.outroClip ? 'Siap' : 'Kosong'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {activeTemplate.outroClip?.fileName || 'Belum ada video penutup'}
+                        </p>
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={templateSlotUploading === 'outro' || composingTemplateVideo}
+                            onClick={() => outroSlotInputRef.current?.click()}
+                            className="flex-1 px-2 py-1 rounded border border-slate-200 text-[11px] font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            {templateSlotUploading === 'outro' ? '...' : 'Unggah'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={templateSlotUploading === 'outro' || composingTemplateVideo}
+                            onClick={() => void handleGenerateInlineBumper('outro')}
+                            title="Buat klip penutup otomatis"
+                            className="px-2 py-1 rounded border border-slate-200 text-[11px] font-medium text-[#C83E1B] hover:bg-orange-50 whitespace-nowrap inline-flex items-center gap-1"
+                          >
+                            <Wand2 className="w-3 h-3" aria-hidden="true" />
+                            <span>Otomatis</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={autoApplyTemplateOnUpload}
+                        onChange={(e) => setAutoApplyTemplateOnUpload(e.target.checked)}
+                        className="rounded border-slate-300 text-[#C83E1B] focus:ring-[#C83E1B]"
+                      />
+                      <span>
+                        Satu upload otomatis pasang Pembuka &amp; Penutup ({activeTemplate.brandHandle}) saat video diunggah
+                      </span>
+                    </label>
+
+                    {composingTemplateVideo && (
+                      <p role="status" className="text-xs text-[#C83E1B] font-medium">
+                        Sedang menggabungkan Pembuka + Utama + Penutup ({activeTemplate.brandHandle})...
+                      </p>
+                    )}
+
+                    {templateNotice && (
+                      <p role="status" className="text-xs text-emerald-700 font-medium">
+                        {templateNotice}
+                      </p>
+                    )}
+
+                    {(() => {
+                      const summary = buildTemplateTimelineSummary(
+                        activeTemplate,
+                        Boolean(rawMainVideo) || (mediaType === 'video' && Boolean(mediaUrl))
+                      );
+                      const hasAnyTemplateClip =
+                        Boolean(activeTemplate.introClip?.mediaUrl) ||
+                        Boolean(activeTemplate.outroClip?.mediaUrl) ||
+                        Boolean(rawMainVideo) ||
+                        (mediaType === 'video' && Boolean(mediaUrl));
+                      const isShowingMerged =
+                        rawMainVideo !== null && mediaUrl !== rawMainVideo.mediaUrl;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="text-[11px] text-slate-500 tabular-nums">
+                            {summary.readyClipsCount}/3 segmen siap · Watermark {activeTemplate.brandHandle}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isShowingMerged && (
+                              <button
+                                type="button"
+                                onClick={handleRestoreRawVideo}
+                                disabled={composingTemplateVideo}
+                                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-100 whitespace-nowrap"
+                              >
+                                Pakai Video Asli
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!hasAnyTemplateClip || composingTemplateVideo}
+                              onClick={() => void handleComposeTemplateVideo()}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#0B0F17] text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Clapperboard className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
+                              <span>
+                                {composingTemplateVideo
+                                  ? 'Menggabungkan Video (.mp4)...'
+                                  : 'Gabungkan Pembuka + Utama + Penutup (.mp4)'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="pt-2 border-t border-slate-200 space-y-3">
@@ -1268,22 +1603,51 @@ export function StudioComposer({
                   {selectedPlatforms.length} dipilih · {accounts.length}/6 terhubung
                 </p>
               </div>
-              {accounts.length > 0 && (
+              {onOpenAccountsHub && (
                 <button
                   type="button"
-                  onClick={
-                    selectedPlatforms.length === accounts.length
-                      ? clearSelection
-                      : selectAllConnected
-                  }
+                  onClick={onOpenAccountsHub}
                   className="min-h-[36px] px-2 text-xs font-semibold text-[#C83E1B] hover:text-[#B03516] whitespace-nowrap"
                 >
-                  {selectedPlatforms.length === accounts.length
-                    ? 'Kosongkan'
-                    : 'Pilih Semua'}
+                  Hubungkan Semua Akun
                 </button>
               )}
             </div>
+
+            <label
+              htmlFor="send-to-all-social"
+              className={`p-3 rounded-xl border flex items-start gap-3 cursor-pointer transition-colors ${
+                allSixSelected
+                  ? 'border-emerald-300 bg-emerald-50/70'
+                  : 'border-slate-200 bg-slate-50 hover:border-slate-300'
+              }`}
+            >
+              <input
+                id="send-to-all-social"
+                type="checkbox"
+                checked={allSixSelected}
+                disabled={connectingAll}
+                onChange={(e) => void handleToggleSendToAllSocial(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#C83E1B] focus:ring-[#C83E1B]"
+              />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900">
+                    Kirim ke Semua Media Sosial (6/6 Akun)
+                  </span>
+                  <span
+                    className={`text-[11px] font-mono font-medium whitespace-nowrap ${
+                      allSixSelected ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {allSixSelected ? 'Aktif Semua' : 'Sebagian'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-snug">
+                  Tanda ini memastikan 1 postingan &amp; 1 upload langsung terhubung serta terposting ke YouTube, Instagram, TikTok, Threads, X, dan Facebook sekaligus.
+                </p>
+              </div>
+            </label>
 
             <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl sm:rounded-lg overflow-hidden">
               {PLATFORM_ORDER.map((platform) => {
@@ -1330,7 +1694,7 @@ export function StudioComposer({
                         </div>
                         <div className="text-[11px] text-slate-500">
                           {account
-                            ? `${account.connectionMode === 'oauth' ? 'OAuth Live' : 'Sandbox'} · ${pValidation.charCount}/${pValidation.charLimit} kar`
+                            ? `${account.connectionMode === 'oauth' ? 'OAuth Live' : 'Terhubung'} · ${pValidation.charCount}/${pValidation.charLimit} kar`
                             : 'Belum terhubung'}
                         </div>
                       </label>
@@ -1398,8 +1762,12 @@ export function StudioComposer({
                   : publishing
                     ? 'Mengirim ke semua akun...'
                     : scheduleEnabled
-                      ? `Jadwalkan ke ${selectedPlatforms.length} Akun`
-                      : `Posting ke ${selectedPlatforms.length} Akun Sekaligus`}
+                      ? allSixSelected
+                        ? 'Jadwalkan ke Semua 6 Medsos'
+                        : `Jadwalkan ke ${selectedPlatforms.length} Akun`
+                      : allSixSelected
+                        ? '1 Upload · Posting ke Semua 6 Medsos'
+                        : `Posting ke ${selectedPlatforms.length} Akun Sekaligus`}
               </span>
             </button>
           </div>
@@ -1476,6 +1844,7 @@ export function StudioComposer({
         onClose={() => setDriveModalOpen(false)}
         onMediaImported={(imported) => {
           setFormError(null);
+          setTemplateNotice(null);
           setMediaUrl(imported.mediaUrl);
           setMediaUrlInput(imported.mediaUrl);
           setMediaType(imported.mediaType);
@@ -1484,8 +1853,26 @@ export function StudioComposer({
             byteSize: imported.byteSize,
           });
           setDriveMedia(imported.driveMedia);
-          if (imported.mediaType === 'video' && format === 'feed') {
-            setFormat('short_video');
+          if (imported.mediaType === 'video') {
+            setRawMainVideo({
+              mediaUrl: imported.mediaUrl,
+              fileName: imported.driveMedia.fileName,
+              byteSize: imported.byteSize,
+            });
+            if (format === 'feed') {
+              setFormat('short_video');
+            }
+            if (
+              shouldAutoComposeTemplateOnUpload(
+                activeTemplate,
+                autoApplyTemplateOnUpload,
+                imported.mediaType
+              )
+            ) {
+              void runTemplateMerge(imported.mediaUrl);
+            }
+          } else {
+            setRawMainVideo(null);
           }
         }}
       />

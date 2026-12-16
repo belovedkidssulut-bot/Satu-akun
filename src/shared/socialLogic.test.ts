@@ -3,24 +3,32 @@ import assert from 'node:assert/strict';
 import {
   MAX_MEDIA_BYTES,
   PLATFORM_ORDER,
+  PLATFORM_SPECS,
   buildAutoFitOverrides,
   buildLinkedPostUrl,
+  buildTemplateTimelineSummary,
   composePlatformPayload,
   computeWorkspaceMetrics,
+  createDefaultVideoTemplates,
   filterLinkedPosts,
   formatByteSize,
   formatHttpFailureMessage,
   getMediaDeliveryLabel,
+  getTemplateResolution,
   isRealOAuthCredentialValue,
   normalizeExternalUrlInput,
   normalizeHandle,
   normalizeHashtags,
+  normalizeTemplateHandle,
   parseJsonTextSafe,
+  resolveAccountProfileUrl,
   resolvePublicMediaUrl,
   sanitizeExternalUrl,
   sanitizePlatformOverrides,
+  shouldAutoComposeTemplateOnUpload,
   validateMediaUpload,
   validatePostForPlatforms,
+  validateVideoTemplate,
   type ConnectedAccount,
   type CrossPostRecord,
   type MasterPostInput,
@@ -37,10 +45,31 @@ test('PLATFORM_ORDER contains all 6 requested platforms', () => {
   ]);
 });
 
-test('normalizeHandle formats handles cleanly per platform', () => {
+test('normalizeHandle formats handles cleanly per platform and extracts from URLs', () => {
   assert.equal(normalizeHandle('x', 'satukan'), '@satukan');
   assert.equal(normalizeHandle('threads', '@creator.id'), '@creator.id');
   assert.equal(normalizeHandle('facebook', '@PageName'), 'PageName');
+  assert.equal(normalizeHandle('youtube', 'https://www.youtube.com/@tokokreatif'), '@tokokreatif');
+  assert.equal(normalizeHandle('instagram', 'instagram.com/kreator.id/'), '@kreator.id');
+  assert.equal(normalizeHandle('tiktok', 'https://www.tiktok.com/@studioid?lang=id'), '@studioid');
+  assert.equal(normalizeHandle('facebook', 'https://www.facebook.com/HalamanResmi'), 'HalamanResmi');
+});
+
+test('resolveAccountProfileUrl normalizes domains, falls back for handles, and blocks unsafe URLs', () => {
+  assert.deepEqual(resolveAccountProfileUrl('youtube', '@toko', ''), {
+    valid: true,
+    url: 'https://www.youtube.com/@toko',
+  });
+  assert.deepEqual(resolveAccountProfileUrl('instagram', '@toko', '@toko'), {
+    valid: true,
+    url: 'https://www.instagram.com/toko/',
+  });
+  assert.deepEqual(resolveAccountProfileUrl('x', '@toko', 'x.com/toko'), {
+    valid: true,
+    url: 'https://x.com/toko',
+  });
+  const bad = resolveAccountProfileUrl('x', '@toko', 'javascript:alert(1)');
+  assert.equal(bad.valid, false);
 });
 
 test('sanitizeExternalUrl rejects unsafe schemes and private network hosts', () => {
@@ -304,6 +333,82 @@ test('normalizeExternalUrlInput and sanitizePlatformOverrides sanitize inputs sa
   });
   assert.deepEqual(clean, { x: 'Teks singkat X' });
   assert.deepEqual(sanitizePlatformOverrides(null), {});
+});
+
+test('@higayon defaults and video intro/outro template helpers work accurately', () => {
+  assert.equal(PLATFORM_SPECS.youtube.defaultSandboxHandle, '@higayon');
+  assert.equal(PLATFORM_SPECS.instagram.defaultSandboxHandle, '@higayon');
+  assert.equal(PLATFORM_SPECS.facebook.defaultSandboxHandle, 'higayon');
+
+  assert.equal(normalizeTemplateHandle('higayon'), '@higayon');
+  assert.equal(normalizeTemplateHandle(''), '@higayon');
+
+  const templates = createDefaultVideoTemplates();
+  assert.equal(templates.length, 3);
+  assert.equal(templates[0].brandHandle, '@higayon');
+  assert.equal(validateVideoTemplate(templates[0]).valid, true);
+
+  const badTpl = validateVideoTemplate({
+    name: 'Test',
+    brandHandle: '@higayon',
+    introClip: { mediaUrl: 'javascript:alert(1)', fileName: 'x.mp4', byteSize: 10 },
+  });
+  assert.equal(badTpl.valid, false);
+
+  const res916 = getTemplateResolution('9:16');
+  assert.equal(res916.width, 720);
+  assert.equal(res916.height, 1280);
+
+  const tplWithClips = {
+    ...templates[0],
+    introClip: { mediaUrl: '/api/media/intro.mp4', fileName: 'intro.mp4', byteSize: 1024 },
+    outroClip: { mediaUrl: '/api/media/outro.mp4', fileName: 'outro.mp4', byteSize: 2048 },
+  };
+  const summaryReady = buildTemplateTimelineSummary(tplWithClips, true);
+  assert.equal(summaryReady.readyClipsCount, 3);
+  assert.equal(summaryReady.canAssemble, true);
+
+  const summaryNoMain = buildTemplateTimelineSummary(tplWithClips, false);
+  assert.equal(summaryNoMain.readyClipsCount, 2);
+  assert.equal(summaryNoMain.canAssemble, false);
+
+  assert.equal(shouldAutoComposeTemplateOnUpload(tplWithClips, true, 'video'), true);
+  assert.equal(shouldAutoComposeTemplateOnUpload(tplWithClips, false, 'video'), false);
+  assert.equal(shouldAutoComposeTemplateOnUpload(tplWithClips, true, 'image'), false);
+  assert.equal(shouldAutoComposeTemplateOnUpload(templates[0], true, 'video'), false);
+});
+
+test('single upload validates across all 6 connected accounts simultaneously', () => {
+  const allAccounts: ConnectedAccount[] = PLATFORM_ORDER.map((platform) => ({
+    id: `acc_${platform}`,
+    platform,
+    handle: PLATFORM_SPECS[platform].defaultSandboxHandle,
+    displayName: PLATFORM_SPECS[platform].defaultSandboxName,
+    profileUrl: `https://example.com/${platform}`,
+    connectionMode: 'sandbox',
+    autoSelectByDefault: true,
+    connectedAt: '2026-12-16T00:00:00.000Z',
+    lastSyncedAt: '2026-12-16T00:00:00.000Z',
+    scopes: [],
+  }));
+
+  const postWithOneUpload: MasterPostInput = {
+    title: 'Satu Unggahan untuk Semua Kanal',
+    caption: 'Satu kali unggah langsung terkirim ke YouTube, Instagram, TikTok, Threads, X, dan Facebook.',
+    hashtags: '#higayon #satukanpost',
+    linkUrl: 'https://satukanpost.id/rilis',
+    mediaUrl: '/api/media/123e4567-e89b-12d3-a456-426614174000.mp4',
+    mediaType: 'video',
+    format: 'short_video',
+    scheduledFor: null,
+  };
+
+  const result = validatePostForPlatforms(postWithOneUpload, [...PLATFORM_ORDER], allAccounts);
+  assert.equal(result.valid, true);
+  assert.equal(result.globalErrors.length, 0);
+  for (const platform of PLATFORM_ORDER) {
+    assert.equal(result.perPlatform[platform].ready, true);
+  }
 });
 
 

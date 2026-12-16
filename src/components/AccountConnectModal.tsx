@@ -3,8 +3,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   PLATFORM_SPECS,
   buildProfileUrl,
-  normalizeExternalUrlInput,
   normalizeHandle,
+  resolveAccountProfileUrl,
   type ConnectedAccount,
   type PlatformId,
 } from '../shared/socialLogic';
@@ -16,13 +16,14 @@ interface AccountConnectModalProps {
   existingAccount: ConnectedAccount | null;
   oauthStatus: PlatformOAuthConfigStatus | null;
   onClose: () => void;
-  onStartOAuth: (platform: PlatformId) => Promise<void>;
+  onStartOAuth: (platform: PlatformId) => Promise<{ opened: boolean; url: string }>;
   onSaveSandbox: (payload: {
     platform: PlatformId;
     handle: string;
     displayName: string;
     profileUrl: string;
     isEdit: boolean;
+    forceSandboxMode?: boolean;
   }) => Promise<void>;
 }
 
@@ -41,6 +42,7 @@ export function AccountConnectModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
+  const [oauthFallbackUrl, setOauthFallbackUrl] = useState<string | null>(null);
 
   const isOAuthConfigured = oauthStatus?.configured ?? false;
 
@@ -56,6 +58,7 @@ export function AccountConnectModal({
     setActiveTab(isOAuthConfigured ? 'oauth' : 'workspace');
     setError(null);
     setCopiedCallback(false);
+    setOauthFallbackUrl(null);
   }, [platform, existingAccount, isOAuthConfigured]);
 
   if (!platform) return null;
@@ -86,21 +89,28 @@ export function AccountConnectModal({
   const handleSandboxSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (!handle.trim() || !displayName.trim()) {
-      setError('Nama akun dan username/handle wajib diisi.');
+    if (!handle.trim() && !displayName.trim()) {
+      setError('Nama akun atau username/handle wajib diisi.');
+      return;
+    }
+
+    const normalized = normalizeHandle(platform, handle.trim() || displayName.trim());
+    const cleanDisplayName = displayName.trim() || normalized.replace(/^@+/, '');
+    const resolvedUrl = resolveAccountProfileUrl(platform, normalized, profileUrl);
+    if (!resolvedUrl.valid) {
+      setError(resolvedUrl.error);
       return;
     }
 
     setSubmitting(true);
     try {
-      const normalized = normalizeHandle(platform, handle);
-      const rawUrl = normalizeExternalUrlInput(profileUrl);
       await onSaveSandbox({
         platform,
         handle: normalized,
-        displayName: displayName.trim(),
-        profileUrl: rawUrl || buildProfileUrl(platform, normalized),
+        displayName: cleanDisplayName,
+        profileUrl: resolvedUrl.url,
         isEdit: Boolean(existingAccount),
+        forceSandboxMode: existingAccount?.connectionMode === 'oauth',
       });
       onClose();
     } catch (err) {
@@ -112,9 +122,13 @@ export function AccountConnectModal({
 
   const handleOAuthClick = async () => {
     setError(null);
+    setOauthFallbackUrl(null);
     setSubmitting(true);
     try {
-      await onStartOAuth(platform);
+      const res = await onStartOAuth(platform);
+      if (!res.opened && res.url) {
+        setOauthFallbackUrl(res.url);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal membuka jendela OAuth.');
     } finally {
@@ -229,7 +243,6 @@ export function AccountConnectModal({
                 <input
                   id="account-display-name"
                   type="text"
-                  required
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder={spec.defaultSandboxName}
@@ -247,7 +260,6 @@ export function AccountConnectModal({
                 <input
                   id="account-handle"
                   type="text"
-                  required
                   value={handle}
                   onChange={(e) => handleHandleChange(e.target.value)}
                   placeholder={spec.defaultSandboxHandle}
@@ -325,6 +337,17 @@ export function AccountConnectModal({
                   >
                     Hubungkan via OAuth {spec.name}
                   </button>
+                  {oauthFallbackUrl && (
+                    <a
+                      href={oauthFallbackUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full min-h-[42px] py-2 px-4 rounded-xl sm:rounded-lg border border-slate-300 bg-white text-slate-900 text-xs font-semibold hover:bg-slate-100 flex items-center justify-center gap-2"
+                    >
+                      <span>Buka Halaman Izin {spec.name} di Tab Baru</span>
+                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                    </a>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3 text-xs text-slate-600">

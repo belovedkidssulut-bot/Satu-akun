@@ -1,4 +1,4 @@
-import { Link2, PenSquare, Share2, ShieldCheck } from 'lucide-react';
+import { Clapperboard, Link2, PenSquare, Share2, ShieldCheck } from 'lucide-react';
 import type { WorkspaceMetrics } from '../types/social';
 import type { NavSection } from './Sidebar';
 
@@ -14,6 +14,7 @@ const MOBILE_TABS: Array<{
   icon: typeof PenSquare;
 }> = [
   { id: 'studio', label: 'Posting', icon: PenSquare },
+  { id: 'templates', label: 'Template', icon: Clapperboard },
   { id: 'accounts', label: 'Akun', icon: Share2 },
   { id: 'history', label: 'Riwayat', icon: Link2 },
   { id: 'oauth', label: 'Sistem', icon: ShieldCheck },
@@ -29,7 +30,7 @@ export function MobileBottomNav({
       aria-label="Navigasi aplikasi HP"
       className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
     >
-      <div className="grid grid-cols-4 h-14 items-center">
+      <div className="grid grid-cols-5 h-14 items-center">
         {MOBILE_TABS.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeSection === tab.id;

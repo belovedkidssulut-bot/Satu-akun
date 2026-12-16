@@ -43,7 +43,7 @@ export function useGoogleDrive(): GoogleDriveState {
       const msg =
         err instanceof Error ? err.message : 'Gagal memuat profil Google Drive.';
       setError(msg);
-      if (msg.includes('berakhir')) {
+      if (msg.includes('berakhir') || msg.includes('Izin Google Drive')) {
         clearGoogleDriveAccessToken();
         setAccessToken(null);
         setProfile(null);
@@ -62,6 +62,9 @@ export function useGoogleDrive(): GoogleDriveState {
         setUser(authUser);
         setAccessToken(null);
         setProfile(null);
+      },
+      (authError) => {
+        setError(authError);
       }
     );
     return unsubscribe;

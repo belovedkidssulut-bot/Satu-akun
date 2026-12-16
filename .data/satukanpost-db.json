@@ -1,0 +1,148 @@
+{
+  "accounts": {
+    "youtube": {
+      "id": "acc_youtube_6efe72d2",
+      "platform": "youtube",
+      "handle": "@higayon",
+      "displayName": "Higayon Channel",
+      "profileUrl": "https://www.youtube.com/@higayon",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "https://www.googleapis.com/auth/youtube.upload",
+        "https://www.googleapis.com/auth/youtube.readonly"
+      ]
+    },
+    "instagram": {
+      "id": "acc_instagram_60d57831",
+      "platform": "instagram",
+      "handle": "@higayon",
+      "displayName": "Higayon Official",
+      "profileUrl": "https://www.instagram.com/higayon/",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "instagram_business_basic",
+        "instagram_business_content_publish"
+      ]
+    },
+    "tiktok": {
+      "id": "acc_tiktok_9049b3af",
+      "platform": "tiktok",
+      "handle": "@higayon",
+      "displayName": "Higayon",
+      "profileUrl": "https://www.tiktok.com/@higayon",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "user.info.basic",
+        "video.publish",
+        "video.upload"
+      ]
+    },
+    "threads": {
+      "id": "acc_threads_a0dcfd9d",
+      "platform": "threads",
+      "handle": "@higayon",
+      "displayName": "Higayon",
+      "profileUrl": "https://www.threads.net/@higayon",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "threads_basic",
+        "threads_content_publish"
+      ]
+    },
+    "x": {
+      "id": "acc_x_3b0b0842",
+      "platform": "x",
+      "handle": "@higayon",
+      "displayName": "Higayon",
+      "profileUrl": "https://x.com/higayon",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "tweet.read",
+        "tweet.write",
+        "users.read",
+        "offline.access"
+      ]
+    },
+    "facebook": {
+      "id": "acc_facebook_562aec05",
+      "platform": "facebook",
+      "handle": "higayon",
+      "displayName": "Higayon Page",
+      "profileUrl": "https://www.facebook.com/higayon",
+      "connectionMode": "sandbox",
+      "autoSelectByDefault": true,
+      "connectedAt": "2026-12-16T12:44:40.390Z",
+      "lastSyncedAt": "2026-12-16T12:44:40.390Z",
+      "scopes": [
+        "pages_manage_posts",
+        "pages_read_engagement",
+        "public_profile"
+      ]
+    }
+  },
+  "posts": [],
+  "templates": [
+    {
+      "id": "tpl_higayon_vertical",
+      "name": "Higayon Reels & Shorts (9:16)",
+      "brandHandle": "@higayon",
+      "theme": "obsidian",
+      "aspectRatio": "9:16",
+      "watermarkPosition": "bottom-right",
+      "introTitle": "HIGAYON STUDIO",
+      "introSubtitle": "Karya Visual & Cerita Harian · @higayon",
+      "outroTitle": "Terima Kasih Telah Menonton",
+      "outroSubtitle": "Ikuti terus pembaruan kami di @higayon",
+      "introClip": null,
+      "outroClip": null,
+      "isDefault": true,
+      "updatedAt": "2026-12-15T00:00:00.000Z"
+    },
+    {
+      "id": "tpl_higayon_youtube",
+      "name": "Higayon YouTube Sinematik (16:9)",
+      "brandHandle": "@higayon",
+      "theme": "gold_cinema",
+      "aspectRatio": "16:9",
+      "watermarkPosition": "top-right",
+      "introTitle": "@higayon",
+      "introSubtitle": "Serial Edukasi & Produksi Kreatif",
+      "outroTitle": "Subscribe & Aktifkan Notifikasi",
+      "outroSubtitle": "Temukan konten lainnya bersama @higayon",
+      "introClip": null,
+      "outroClip": null,
+      "updatedAt": "2026-12-15T00:00:00.000Z"
+    },
+    {
+      "id": "tpl_higayon_square",
+      "name": "Higayon Minimalis Feed (1:1)",
+      "brandHandle": "@higayon",
+      "theme": "minimal_light",
+      "aspectRatio": "1:1",
+      "watermarkPosition": "bottom-left",
+      "introTitle": "Edisi @higayon",
+      "introSubtitle": "Sorotan Mingguan Lintas Platform",
+      "outroTitle": "Simpan & Bagikan Postingan Ini",
+      "outroSubtitle": "Terhubung resmi dengan @higayon",
+      "introClip": null,
+      "outroClip": null,
+      "updatedAt": "2026-12-15T00:00:00.000Z"
+    }
+  ],
+  "activeTemplateId": "tpl_higayon_vertical"
+}

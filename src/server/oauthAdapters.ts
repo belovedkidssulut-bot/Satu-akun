@@ -8,6 +8,7 @@ import {
   buildProfileUrl,
   isRealOAuthCredentialValue,
   normalizeHandle,
+  parseJsonTextSafe,
   resolvePublicMediaUrl,
   type ConnectedAccount,
   type PlatformId,
@@ -25,7 +26,29 @@ export interface OAuthCredentials {
   clientSecret: string;
 }
 
+async function parseFetchJsonSafe<T extends Record<string, unknown>>(
+  res: globalThis.Response
+): Promise<T> {
+  try {
+    const text = await res.text();
+    const parsed = parseJsonTextSafe(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T;
+    }
+    return {} as T;
+  } catch {
+    return {} as T;
+  }
+}
+
 export function getAppBaseUrl(requestOrigin?: string): string {
+  if (
+    requestOrigin &&
+    /^https:\/\//i.test(requestOrigin) &&
+    !/^https:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(requestOrigin)
+  ) {
+    return requestOrigin.replace(/\/+$/, '');
+  }
   const raw = process.env.APP_URL?.trim();
   if (raw && raw !== 'MY_APP_URL' && /^https?:\/\//i.test(raw)) {
     return raw.replace(/\/+$/, '');
@@ -252,7 +275,7 @@ export async function exchangePlatformOAuthCode(
         grant_type: 'authorization_code',
       }),
     });
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_description || tokenData.error || 'Token YouTube gagal ditukar.'));
     }
@@ -266,9 +289,9 @@ export async function exchangePlatformOAuthCode(
       { headers: { Authorization: `Bearer ${tokens.accessToken}` } }
     );
     if (channelRes.ok) {
-      const channelJson = (await channelRes.json()) as {
+      const channelJson = await parseFetchJsonSafe<{
         items?: Array<{ snippet?: { title?: string; customUrl?: string } }>;
-      };
+      }>(channelRes);
       const snippet = channelJson.items?.[0]?.snippet;
       if (snippet?.title) displayName = snippet.title;
       if (snippet?.customUrl) handle = normalizeHandle('youtube', snippet.customUrl);
@@ -288,7 +311,7 @@ export async function exchangePlatformOAuthCode(
         code_verifier: codeVerifier,
       }),
     });
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_description || tokenData.error || 'Token X gagal ditukar.'));
     }
@@ -301,7 +324,7 @@ export async function exchangePlatformOAuthCode(
       headers: { Authorization: `Bearer ${tokens.accessToken}` },
     });
     if (meRes.ok) {
-      const meJson = (await meRes.json()) as { data?: { username?: string; name?: string } };
+      const meJson = await parseFetchJsonSafe<{ data?: { username?: string; name?: string } }>(meRes);
       if (meJson.data?.username) handle = normalizeHandle('x', meJson.data.username);
       if (meJson.data?.name) displayName = meJson.data.name;
     }
@@ -318,7 +341,7 @@ export async function exchangePlatformOAuthCode(
         code_verifier: codeVerifier,
       }),
     });
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_description || tokenData.error || 'Token TikTok gagal ditukar.'));
     }
@@ -332,9 +355,9 @@ export async function exchangePlatformOAuthCode(
       { headers: { Authorization: `Bearer ${tokens.accessToken}` } }
     );
     if (userRes.ok) {
-      const userJson = (await userRes.json()) as {
+      const userJson = await parseFetchJsonSafe<{
         data?: { user?: { display_name?: string; username?: string } };
-      };
+      }>(userRes);
       if (userJson.data?.user?.username) {
         handle = normalizeHandle('tiktok', userJson.data.user.username);
       }
@@ -354,7 +377,7 @@ export async function exchangePlatformOAuthCode(
         code,
       }),
     });
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_message || tokenData.error || 'Token Threads gagal ditukar.'));
     }
@@ -363,7 +386,7 @@ export async function exchangePlatformOAuthCode(
       `https://graph.threads.net/v1.0/me?fields=id,username,name&access_token=${encodeURIComponent(tokens.accessToken)}`
     );
     if (meRes.ok) {
-      const meJson = (await meRes.json()) as { username?: string; name?: string };
+      const meJson = await parseFetchJsonSafe<{ username?: string; name?: string }>(meRes);
       if (meJson.username) handle = normalizeHandle('threads', meJson.username);
       if (meJson.name) displayName = meJson.name;
     }
@@ -379,7 +402,7 @@ export async function exchangePlatformOAuthCode(
         code,
       }),
     });
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_message || tokenData.error || 'Token Instagram gagal ditukar.'));
     }
@@ -388,7 +411,7 @@ export async function exchangePlatformOAuthCode(
       `https://graph.instagram.com/me?fields=id,username,name&access_token=${encodeURIComponent(tokens.accessToken)}`
     );
     if (meRes.ok) {
-      const meJson = (await meRes.json()) as { username?: string; name?: string };
+      const meJson = await parseFetchJsonSafe<{ username?: string; name?: string }>(meRes);
       if (meJson.username) handle = normalizeHandle('instagram', meJson.username);
       if (meJson.name) displayName = meJson.name;
     }
@@ -403,7 +426,7 @@ export async function exchangePlatformOAuthCode(
     const tokenRes = await fetch(
       `https://graph.facebook.com/v21.0/oauth/access_token?${params.toString()}`
     );
-    const tokenData = (await tokenRes.json()) as Record<string, unknown>;
+    const tokenData = await parseFetchJsonSafe<Record<string, unknown>>(tokenRes);
     if (!tokenRes.ok || typeof tokenData.access_token !== 'string') {
       throw new Error(String(tokenData.error_message || 'Token Facebook gagal ditukar.'));
     }
@@ -412,7 +435,7 @@ export async function exchangePlatformOAuthCode(
       `https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(tokens.accessToken)}`
     );
     if (meRes.ok) {
-      const meJson = (await meRes.json()) as { id?: string; name?: string };
+      const meJson = await parseFetchJsonSafe<{ id?: string; name?: string }>(meRes);
       if (meJson.name) {
         displayName = meJson.name;
         handle = normalizeHandle('facebook', meJson.name.replace(/\s+/g, ''));

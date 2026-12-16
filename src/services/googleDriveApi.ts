@@ -35,6 +35,11 @@ export async function fetchGoogleDriveProfile(
     if (res.status === 401) {
       throw new Error('Sesi Google Drive berakhir. Silakan masuk ulang dengan Google.');
     }
+    if (res.status === 403) {
+      throw new Error(
+        'Izin Google Drive belum diberikan. Silakan masuk ulang dan centang seluruh izin akses Google Drive.'
+      );
+    }
     throw new Error('Gagal membaca profil dan kapasitas Google Drive.');
   }
   const data = (await res.json()) as {
@@ -132,6 +137,7 @@ export async function importMediaFromGoogleDrive(
 }> {
   const res = await fetch('/api/drive/import', {
     method: 'POST',
+    cache: 'no-store',
     credentials: 'same-origin',
     headers: {
       Accept: 'application/json',
@@ -173,6 +179,7 @@ export async function uploadLocalMediaToGoogleDrive(
 ): Promise<DriveMediaLink> {
   const res = await fetch('/api/drive/upload-local', {
     method: 'POST',
+    cache: 'no-store',
     credentials: 'same-origin',
     headers: {
       Accept: 'application/json',

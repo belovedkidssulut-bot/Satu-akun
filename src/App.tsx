@@ -7,6 +7,7 @@ import {
   type ConnectedAccount,
   type CrossPostRecord,
   type PlatformId,
+  type VideoTemplateConfig,
 } from './shared/socialLogic';
 import type { WorkspaceStateResponse } from './types/social';
 import { apiRequest } from './utils/api';
@@ -18,6 +19,7 @@ import { OAuthGuideView } from './components/OAuthGuideView';
 import { OfflineBanner } from './components/OfflineBanner';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { StudioComposer } from './components/StudioComposer';
+import { VideoTemplateStudio } from './components/VideoTemplateStudio';
 import { useGoogleDrive } from './hooks/useGoogleDrive';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 
@@ -37,6 +39,12 @@ const SECTION_META: Record<
     mobileTitle: 'SatukanPost',
     primaryActionLabel: 'Kelola 6 Akun',
     targetSection: 'accounts',
+  },
+  templates: {
+    title: 'Template Video Pembuka & Penutup @higayon',
+    mobileTitle: 'Template Video',
+    primaryActionLabel: 'Buat Postingan',
+    targetSection: 'studio',
   },
   accounts: {
     title: 'Akun Media Sosial Terhubung',
@@ -189,7 +197,30 @@ export default function App() {
     };
   }, [fetchWorkspace]);
 
-  const handleStartOAuth = async (platform: PlatformId) => {
+  const applyAccountsUpdate = useCallback(
+    (updater: (prevAccounts: ConnectedAccount[]) => ConnectedAccount[]) => {
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextAccounts = updater(prev.accounts);
+        const nextWorkspace: WorkspaceStateResponse = {
+          ...prev,
+          accounts: nextAccounts,
+          metrics: computeWorkspaceMetrics(nextAccounts, prev.posts),
+        };
+        try {
+          localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
+        } catch {
+          // ignore storage quota issues
+        }
+        return nextWorkspace;
+      });
+    },
+    []
+  );
+
+  const handleStartOAuth = async (
+    platform: PlatformId
+  ): Promise<{ opened: boolean; url: string }> => {
     const res = await apiRequest<{ configured: boolean; url: string | null }>(
       `/api/oauth/${platform}/url`
     );
@@ -198,15 +229,21 @@ export default function App() {
         `Kredensial OAuth untuk ${PLATFORM_SPECS[platform].name} belum diatur di server.`
       );
     }
-    const popup = window.open(
-      res.url,
-      `oauth_${platform}`,
-      'width=620,height=720'
-    );
-    if (!popup) {
-      // Mobile browsers & standalone PWA often block popups: redirect same-tab cleanly
-      window.location.assign(res.url);
+    let popup: Window | null = null;
+    try {
+      popup = window.open(res.url, `oauth_${platform}`, 'width=620,height=720');
+    } catch {
+      popup = null;
     }
+    if (!popup) {
+      const isTopLevel = typeof window !== 'undefined' && window.self === window.top;
+      if (isTopLevel) {
+        window.location.assign(res.url);
+        return { opened: true, url: res.url };
+      }
+      return { opened: false, url: res.url };
+    }
+    return { opened: true, url: res.url };
   };
 
   const handleSaveSandboxAccount = async (payload: {
@@ -215,9 +252,11 @@ export default function App() {
     displayName: string;
     profileUrl: string;
     isEdit: boolean;
+    forceSandboxMode?: boolean;
   }) => {
-    if (payload.isEdit) {
-      await apiRequest<{ account: ConnectedAccount }>(
+    let savedAccount: ConnectedAccount;
+    if (payload.isEdit && !payload.forceSandboxMode) {
+      const res = await apiRequest<{ account: ConnectedAccount }>(
         `/api/accounts/${payload.platform}`,
         {
           method: 'PATCH',
@@ -228,8 +267,9 @@ export default function App() {
           }),
         }
       );
+      savedAccount = res.account;
     } else {
-      await apiRequest<{ account: ConnectedAccount }>(
+      const res = await apiRequest<{ account: ConnectedAccount }>(
         '/api/accounts/connect-sandbox',
         {
           method: 'POST',
@@ -241,12 +281,20 @@ export default function App() {
           }),
         }
       );
+      savedAccount = res.account;
     }
+
+    applyAccountsUpdate((prev) => {
+      const exists = prev.some((a) => a.platform === savedAccount.platform);
+      return exists
+        ? prev.map((a) => (a.platform === savedAccount.platform ? savedAccount : a))
+        : [...prev, savedAccount];
+    });
     setBanner({
       type: 'success',
-      message: `Akun ${PLATFORM_SPECS[payload.platform].name} (${payload.handle}) berhasil ditautkan.`,
+      message: `Akun ${PLATFORM_SPECS[payload.platform].name} (${savedAccount.handle}) berhasil ditautkan.`,
     });
-    await fetchWorkspace();
+    void fetchWorkspace();
   };
 
   const handleConnectAllSandbox = async (opts?: {
@@ -257,20 +305,26 @@ export default function App() {
     setConnectingAll(true);
     setBanner(null);
     try {
-      await apiRequest('/api/accounts/connect-all-sandbox', {
-        method: 'POST',
-        body: JSON.stringify({
-          brandName: opts?.brandName,
-          brandHandle: opts?.brandHandle,
-          overwrite: opts?.overwrite,
-        }),
-      });
+      const res = await apiRequest<{ accounts: ConnectedAccount[] }>(
+        '/api/accounts/connect-all-sandbox',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            brandName: opts?.brandName,
+            brandHandle: opts?.brandHandle,
+            overwrite: opts?.overwrite,
+          }),
+        }
+      );
+      if (Array.isArray(res.accounts)) {
+        applyAccountsUpdate(() => res.accounts);
+      }
       setBanner({
         type: 'success',
         message:
           'Keenam akun (YouTube, Instagram, TikTok, Threads, X, dan Facebook) terhubung dan siap untuk sekali posting.',
       });
-      await fetchWorkspace();
+      void fetchWorkspace();
     } catch (err) {
       setBanner({
         type: 'error',
@@ -289,11 +343,19 @@ export default function App() {
     nextValue: boolean
   ) => {
     try {
-      await apiRequest(`/api/accounts/${platform}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ autoSelectByDefault: nextValue }),
-      });
-      await fetchWorkspace();
+      const res = await apiRequest<{ account: ConnectedAccount }>(
+        `/api/accounts/${platform}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ autoSelectByDefault: nextValue }),
+        }
+      );
+      if (res.account) {
+        applyAccountsUpdate((prev) =>
+          prev.map((a) => (a.platform === platform ? res.account : a))
+        );
+      }
+      void fetchWorkspace();
     } catch (err) {
       setBanner({
         type: 'error',
@@ -306,11 +368,12 @@ export default function App() {
   const handleDisconnect = async (platform: PlatformId) => {
     try {
       await apiRequest(`/api/accounts/${platform}`, { method: 'DELETE' });
+      applyAccountsUpdate((prev) => prev.filter((a) => a.platform !== platform));
       setBanner({
         type: 'success',
         message: `Koneksi ${PLATFORM_SPECS[platform].name} diputuskan.`,
       });
-      await fetchWorkspace();
+      void fetchWorkspace();
     } catch (err) {
       setBanner({
         type: 'error',
@@ -427,8 +490,51 @@ export default function App() {
     }
   };
 
+  const handleTemplatesUpdated = useCallback(
+    (payload: { templates: VideoTemplateConfig[]; activeTemplateId: string }) => {
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextWorkspace: WorkspaceStateResponse = {
+          ...prev,
+          templates: payload.templates,
+          activeTemplateId: payload.activeTemplateId,
+        };
+        try {
+          localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
+        } catch {
+          // ignore storage quota errors
+        }
+        return nextWorkspace;
+      });
+    },
+    []
+  );
+
+  const handleSelectActiveTemplate = useCallback(
+    async (templateId: string) => {
+      try {
+        const res = await apiRequest<{
+          templates: VideoTemplateConfig[];
+          activeTemplateId: string;
+        }>(`/api/templates/${encodeURIComponent(templateId)}/activate`, {
+          method: 'POST',
+        });
+        handleTemplatesUpdated(res);
+      } catch (err) {
+        setBanner({
+          type: 'error',
+          message:
+            err instanceof Error ? err.message : 'Gagal memilih template video.',
+        });
+      }
+    },
+    [handleTemplatesUpdated]
+  );
+
   const accounts = workspace?.accounts ?? [];
   const posts = workspace?.posts ?? [];
+  const templates = workspace?.templates ?? [];
+  const activeTemplateId = workspace?.activeTemplateId ?? '';
   const metrics = workspace?.metrics ?? {
     connectedCount: 0,
     totalPlatforms: 6,
@@ -543,13 +649,32 @@ export default function App() {
               {activeSection === 'studio' && (
                 <StudioComposer
                   accounts={accounts}
+                  templates={templates}
+                  activeTemplateId={activeTemplateId}
                   isOnline={isOnline}
                   drive={drive}
                   onOpenConnectModal={(plat) => setModalPlatform(plat)}
                   onConnectAllSandbox={handleConnectAllSandbox}
                   onPostPublished={handlePostPublished}
+                  onSelectActiveTemplate={handleSelectActiveTemplate}
+                  onTemplatesUpdated={handleTemplatesUpdated}
+                  onOpenTemplateStudio={() => setActiveSection('templates')}
+                  onOpenAccountsHub={() => setActiveSection('accounts')}
                   onViewHistory={() => setActiveSection('history')}
                   connectingAll={connectingAll}
+                />
+              )}
+
+              {activeSection === 'templates' && (
+                <VideoTemplateStudio
+                  templates={templates}
+                  activeTemplateId={activeTemplateId}
+                  drive={drive}
+                  onTemplatesUpdated={handleTemplatesUpdated}
+                  onUseTemplateInStudio={(tplId) => {
+                    void handleSelectActiveTemplate(tplId);
+                    setActiveSection('studio');
+                  }}
                 />
               )}
 

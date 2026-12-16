@@ -5,9 +5,11 @@ import {
   PLATFORM_ORDER,
   PLATFORM_SPECS,
   buildProfileUrl,
+  createDefaultVideoTemplates,
   type ConnectedAccount,
   type CrossPostRecord,
   type PlatformId,
+  type VideoTemplateConfig,
 } from '../shared/socialLogic.ts';
 
 export interface StoredTokenBundle {
@@ -30,6 +32,8 @@ export interface OAuthPendingState {
 interface PersistedDatabase {
   accounts: Partial<Record<PlatformId, StoredAccountRecord>>;
   posts: CrossPostRecord[];
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -77,7 +81,13 @@ function createInitialWorkspaceDatabase(): PersistedDatabase {
       scopes: spec.scopes,
     };
   }
-  return { accounts, posts: [] };
+  const templates = createDefaultVideoTemplates();
+  return {
+    accounts,
+    posts: [],
+    templates,
+    activeTemplateId: templates[0].id,
+  };
 }
 
 function readDatabase(): PersistedDatabase {
@@ -88,14 +98,37 @@ function readDatabase(): PersistedDatabase {
     return initial;
   }
   try {
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    const raw = fs.readFileSync(DB_FILE, 'utf8').trim();
+    if (!raw) {
+      const initial = createInitialWorkspaceDatabase();
+      writeDatabase(initial);
+      return initial;
+    }
     const parsed = JSON.parse(raw) as Partial<PersistedDatabase>;
+    const defaultTemplates = createDefaultVideoTemplates();
+    const templates =
+      Array.isArray(parsed.templates) && parsed.templates.length > 0
+        ? parsed.templates
+        : defaultTemplates;
+    const activeTemplateId =
+      typeof parsed.activeTemplateId === 'string' &&
+      templates.some((t) => t.id === parsed.activeTemplateId)
+        ? parsed.activeTemplateId
+        : templates[0].id;
     return {
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
       posts: Array.isArray(parsed.posts) ? parsed.posts : [],
+      templates,
+      activeTemplateId,
     };
   } catch {
-    return { accounts: {}, posts: [] };
+    const defaultTemplates = createDefaultVideoTemplates();
+    return {
+      accounts: {},
+      posts: [],
+      templates: defaultTemplates,
+      activeTemplateId: defaultTemplates[0].id,
+    };
   }
 }
 
@@ -128,6 +161,15 @@ export function upsertStoredAccount(record: StoredAccountRecord): ConnectedAccou
   db.accounts[record.platform] = record;
   writeDatabase(db);
   return toPublicAccount(record);
+}
+
+export function upsertManyStoredAccounts(records: StoredAccountRecord[]): ConnectedAccount[] {
+  const db = readDatabase();
+  for (const record of records) {
+    db.accounts[record.platform] = record;
+  }
+  writeDatabase(db);
+  return records.map(toPublicAccount);
 }
 
 export function updatePublicAccountSettings(
@@ -241,3 +283,81 @@ export function consumeOAuthState(
   if (Date.now() - entry.createdAt > STATE_TTL_MS) return null;
   return entry;
 }
+
+export function listVideoTemplates(): {
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
+} {
+  const db = readDatabase();
+  return {
+    templates: db.templates,
+    activeTemplateId: db.activeTemplateId,
+  };
+}
+
+export function getVideoTemplateById(id: string): VideoTemplateConfig | null {
+  const db = readDatabase();
+  return db.templates.find((t) => t.id === id) ?? null;
+}
+
+export function saveVideoTemplate(
+  template: VideoTemplateConfig,
+  activate = true
+): { templates: VideoTemplateConfig[]; activeTemplateId: string; template: VideoTemplateConfig } {
+  const db = readDatabase();
+  const idx = db.templates.findIndex((t) => t.id === template.id);
+  if (idx >= 0) {
+    db.templates[idx] = template;
+  } else {
+    db.templates.unshift(template);
+  }
+  if (activate) {
+    db.activeTemplateId = template.id;
+  }
+  writeDatabase(db);
+  return {
+    templates: db.templates,
+    activeTemplateId: db.activeTemplateId,
+    template,
+  };
+}
+
+export function setActiveVideoTemplate(id: string): {
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
+} | null {
+  const db = readDatabase();
+  if (!db.templates.some((t) => t.id === id)) {
+    return null;
+  }
+  db.activeTemplateId = id;
+  writeDatabase(db);
+  return {
+    templates: db.templates,
+    activeTemplateId: db.activeTemplateId,
+  };
+}
+
+export function deleteVideoTemplateById(id: string): {
+  templates: VideoTemplateConfig[];
+  activeTemplateId: string;
+} | null {
+  const db = readDatabase();
+  if (db.templates.length <= 1) {
+    return null;
+  }
+  const next = db.templates.filter((t) => t.id !== id);
+  if (next.length === db.templates.length) {
+    return null;
+  }
+  db.templates = next;
+  if (db.activeTemplateId === id) {
+    db.activeTemplateId = next[0].id;
+  }
+  writeDatabase(db);
+  return {
+    templates: db.templates,
+    activeTemplateId: db.activeTemplateId,
+  };
+}
+

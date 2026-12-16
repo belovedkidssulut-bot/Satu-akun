@@ -5,6 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  DEFAULT_TEMPLATE_HANDLE,
   MAX_MEDIA_BYTES,
   PLATFORM_ORDER,
   PLATFORM_SPECS,
@@ -12,14 +13,20 @@ import {
   composePlatformPayload,
   computeWorkspaceMetrics,
   isPlatformId,
+  isVideoTemplateAspectRatio,
+  isVideoTemplateTheme,
+  isVideoWatermarkPosition,
   normalizeExternalUrlInput,
   normalizeHandle,
   normalizeHashtags,
+  normalizeTemplateHandle,
+  resolveAccountProfileUrl,
   sanitizeExternalUrl,
   sanitizeMediaOrExternalUrl,
   sanitizePlatformOverrides,
   validateMediaUpload,
   validatePostForPlatforms,
+  validateVideoTemplate,
   type ContentFormat,
   type CrossPostRecord,
   type DriveMediaLink,
@@ -27,20 +34,28 @@ import {
   type PlatformId,
   type PlatformPostLink,
   type PostStatus,
+  type VideoClipSlot,
+  type VideoTemplateConfig,
 } from './src/shared/socialLogic.ts';
 import {
   consumeOAuthState,
   deletePostById,
+  deleteVideoTemplateById,
   getChunksDir,
   getPostById,
-  getStoredAccount,
   getUploadsDir,
+  getStoredAccount,
+  getVideoTemplateById,
   listPosts,
   listPublicAccounts,
+  listVideoTemplates,
   removeStoredAccount,
   savePost,
+  saveVideoTemplate,
+  setActiveVideoTemplate,
   toPublicAccount,
   updatePublicAccountSettings,
+  upsertManyStoredAccounts,
   upsertStoredAccount,
 } from './src/server/store.ts';
 import {
@@ -49,6 +64,10 @@ import {
   isValidDriveFileId,
   uploadLocalMediaToDrive,
 } from './src/server/driveService.ts';
+import {
+  composeTemplateVideo,
+  renderBrandedBumperVideo,
+} from './src/server/videoTemplateEngine.ts';
 import {
   buildPlatformAuthorizationUrl,
   createSandboxAccountRecord,
@@ -98,6 +117,12 @@ function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): 
     return;
   }
 
+  const secFetchSite = (req.get('Sec-Fetch-Site') || '').toLowerCase();
+  if (secFetchSite === 'same-origin' || secFetchSite === 'same-site') {
+    next();
+    return;
+  }
+
   const host =
     extractPrimaryHost(req.get('X-Forwarded-Host')) ||
     extractPrimaryHost(req.get('Host'));
@@ -123,6 +148,10 @@ function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): 
           next();
           return;
         }
+      }
+      if (candidateUrl.hostname.endsWith('.run.app')) {
+        next();
+        return;
       }
     } catch {
       // ignore invalid URL headers
@@ -161,6 +190,11 @@ async function startServer(): Promise<void> {
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', true);
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
   app.use('/api', verifyMutationOrigin);
 
   interface PendingChunkUpload {
@@ -451,11 +485,14 @@ async function startServer(): Promise<void> {
     const reqOrigin = getRequestOrigin(req);
     const accounts = listPublicAccounts();
     const posts = listPosts();
+    const { templates, activeTemplateId } = listVideoTemplates();
     res.json({
       appUrl: getAppBaseUrl(reqOrigin),
       platformsConfigStatus: getAllPlatformOAuthStatuses(reqOrigin),
       accounts,
       posts,
+      templates,
+      activeTemplateId,
       metrics: computeWorkspaceMetrics(accounts, posts),
     });
   });
@@ -485,8 +522,9 @@ async function startServer(): Promise<void> {
       const safeMsg = escapeHtml(errorParam || 'Otorisasi dibatalkan atau kode tidak ditemukan.');
       res.status(400).send(`<!doctype html>
 <html>
-  <body style="font-family:sans-serif;padding:24px;color:#0f172a">
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a;max-width:480px;margin:40px auto">
     <p>Gagal menghubungkan akun: ${safeMsg}</p>
+    <p><a href="/" style="color:#C83E1B;font-weight:600">Kembali ke SatukanPost</a></p>
     <script>
       var errPayload = { type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(errorParam || 'Otorisasi dibatalkan.')} };
       if (typeof BroadcastChannel !== 'undefined') {
@@ -505,7 +543,13 @@ async function startServer(): Promise<void> {
 
     const pendingState = consumeOAuthState(state, rawPlatform);
     if (!pendingState) {
-      res.status(400).send('<p>Sesi OAuth kadaluarsa atau tidak cocok. Silakan coba lagi.</p>');
+      res.status(400).send(`<!doctype html>
+<html>
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a;max-width:480px;margin:40px auto">
+    <p>Sesi OAuth kadaluarsa atau tidak cocok. Silakan coba hubungkan kembali dari aplikasi.</p>
+    <p><a href="/" style="color:#C83E1B;font-weight:600">Kembali ke SatukanPost</a></p>
+  </body>
+</html>`);
       return;
     }
 
@@ -519,8 +563,9 @@ async function startServer(): Promise<void> {
       const publicAccount = upsertStoredAccount(storedRecord);
       res.send(`<!doctype html>
 <html>
-  <body style="font-family:sans-serif;padding:24px;color:#0f172a">
-    <p>Akun ${escapeHtml(PLATFORM_SPECS[rawPlatform].name)} (${escapeHtml(publicAccount.handle)}) berhasil terhubung. Jendela ini akan tertutup otomatis.</p>
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a;max-width:480px;margin:40px auto">
+    <p>Akun ${escapeHtml(PLATFORM_SPECS[rawPlatform].name)} (${escapeHtml(publicAccount.handle)}) berhasil terhubung.</p>
+    <p><a href="/?oauth_connected=${encodeURIComponent(rawPlatform)}" style="color:#C83E1B;font-weight:600">Kembali ke SatukanPost</a></p>
     <script>
       var okPayload = { type: 'OAUTH_AUTH_SUCCESS', platform: '${rawPlatform}', account: ${JSON.stringify(publicAccount)} };
       if (typeof BroadcastChannel !== 'undefined') {
@@ -530,7 +575,10 @@ async function startServer(): Promise<void> {
       }
       if (window.opener) {
         window.opener.postMessage(okPayload, '*');
-        window.close();
+        try { window.close(); } catch (e) {}
+        setTimeout(function () {
+          window.location.href = '/?oauth_connected=' + encodeURIComponent('${rawPlatform}');
+        }, 1200);
       } else {
         window.location.href = '/?oauth_connected=' + encodeURIComponent('${rawPlatform}');
       }
@@ -541,8 +589,9 @@ async function startServer(): Promise<void> {
       const message = err instanceof Error ? err.message : 'Pertukaran token OAuth gagal.';
       res.status(500).send(`<!doctype html>
 <html>
-  <body style="font-family:sans-serif;padding:24px;color:#b91c1c">
+  <body style="font-family:sans-serif;padding:24px;color:#b91c1c;max-width:480px;margin:40px auto">
     <p>Koneksi gagal: ${escapeHtml(message)}</p>
+    <p><a href="/" style="color:#C83E1B;font-weight:600">Kembali ke SatukanPost</a></p>
     <script>
       var failPayload = { type: 'OAUTH_AUTH_ERROR', platform: '${rawPlatform}', message: ${JSON.stringify(message)} };
       if (typeof BroadcastChannel !== 'undefined') {
@@ -562,7 +611,7 @@ async function startServer(): Promise<void> {
   app.get(['/auth/callback/:platform', '/auth/callback/:platform/'], handleOAuthCallback);
 
   app.post('/api/accounts/connect-sandbox', (req, res) => {
-    const body = req.body as {
+    const body = (req.body || {}) as {
       platform?: string;
       handle?: string;
       displayName?: string;
@@ -575,35 +624,43 @@ async function startServer(): Promise<void> {
     }
 
     const handleInput = typeof body.handle === 'string' ? body.handle.trim() : '';
-    const displayNameInput =
+    const rawDisplayName =
       typeof body.displayName === 'string' ? body.displayName.trim() : '';
 
-    if (!handleInput || !displayNameInput) {
+    if (!handleInput && !rawDisplayName) {
       res.status(400).json({
-        error: 'Nama tampilan dan username/handle akun wajib diisi.',
+        error: 'Nama tampilan atau username/handle akun wajib diisi.',
       });
       return;
     }
 
-    const normalizedHandle = normalizeHandle(body.platform, handleInput);
-    let safeProfileUrl = buildProfileUrl(body.platform, normalizedHandle);
-    if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
-      const sanitized = sanitizeExternalUrl(normalizeExternalUrlInput(body.profileUrl));
-      if (!sanitized) {
-        res.status(400).json({
-          error: 'URL profil harus menggunakan skema http:// atau https:// publik yang valid.',
-        });
-        return;
-      }
-      safeProfileUrl = sanitized;
+    const normalizedHandle = normalizeHandle(
+      body.platform,
+      handleInput || rawDisplayName
+    );
+    const displayNameInput =
+      rawDisplayName || normalizedHandle.replace(/^@+/, '');
+
+    const resolvedProfile = resolveAccountProfileUrl(
+      body.platform,
+      normalizedHandle,
+      typeof body.profileUrl === 'string' ? body.profileUrl : ''
+    );
+    if (!resolvedProfile.valid) {
+      res.status(400).json({ error: resolvedProfile.error });
+      return;
     }
 
+    const existing = getStoredAccount(body.platform);
     const record = createSandboxAccountRecord(
       body.platform,
       normalizedHandle,
       displayNameInput,
-      safeProfileUrl
+      resolvedProfile.url
     );
+    if (existing) {
+      record.autoSelectByDefault = existing.autoSelectByDefault;
+    }
     const saved = upsertStoredAccount(record);
     res.json({ account: saved });
   });
@@ -624,10 +681,11 @@ async function startServer(): Promise<void> {
         : '';
     const shouldOverwrite = Boolean(body.overwrite);
 
-    const connected = PLATFORM_ORDER.map((platform) => {
+    const recordsToSave = [] as ReturnType<typeof createSandboxAccountRecord>[];
+    const finalAccounts = PLATFORM_ORDER.map((platform) => {
       const existing = getStoredAccount(platform);
       if (existing && (!shouldOverwrite || existing.connectionMode === 'oauth')) {
-        return toPublicAccount(existing);
+        return existing;
       }
       const nextHandle = brandHandle
         ? normalizeHandle(platform, brandHandle)
@@ -639,10 +697,20 @@ async function startServer(): Promise<void> {
         nextHandle,
         nextName
       );
-      return upsertStoredAccount(record);
+      if (existing && !shouldOverwrite) {
+        record.autoSelectByDefault = existing.autoSelectByDefault;
+      } else {
+        record.autoSelectByDefault = true;
+      }
+      recordsToSave.push(record);
+      return record;
     });
 
-    res.json({ accounts: connected });
+    if (recordsToSave.length > 0) {
+      upsertManyStoredAccounts(recordsToSave);
+    }
+
+    res.json({ accounts: finalAccounts.map(toPublicAccount) });
   });
 
   app.patch('/api/accounts/:platform', (req, res) => {
@@ -652,27 +720,31 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const body = req.body as {
+    const body = (req.body || {}) as {
       handle?: string;
       displayName?: string;
       profileUrl?: string;
       autoSelectByDefault?: boolean;
     };
 
-    let nextProfileUrl: string | undefined;
-    if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
-      const sanitized = sanitizeExternalUrl(normalizeExternalUrlInput(body.profileUrl));
-      if (!sanitized) {
-        res.status(400).json({ error: 'URL profil tidak valid.' });
-        return;
-      }
-      nextProfileUrl = sanitized;
-    }
-
     const nextHandle =
       typeof body.handle === 'string' && body.handle.trim()
         ? normalizeHandle(rawPlatform, body.handle)
         : undefined;
+
+    let nextProfileUrl: string | undefined;
+    if (typeof body.profileUrl === 'string' && body.profileUrl.trim()) {
+      const resolvedProfile = resolveAccountProfileUrl(
+        rawPlatform,
+        nextHandle || PLATFORM_SPECS[rawPlatform].defaultSandboxHandle,
+        body.profileUrl
+      );
+      if (!resolvedProfile.valid) {
+        res.status(400).json({ error: resolvedProfile.error });
+        return;
+      }
+      nextProfileUrl = resolvedProfile.url;
+    }
 
     const updated = updatePublicAccountSettings(rawPlatform, {
       handle: nextHandle,
@@ -685,7 +757,22 @@ async function startServer(): Promise<void> {
     });
 
     if (!updated) {
-      res.status(404).json({ error: 'Akun platform belum terhubung.' });
+      // Auto-upsert cleanly if account state was absent (e.g. cold restart or out-of-sync client)
+      const fallbackHandle = nextHandle || PLATFORM_SPECS[rawPlatform].defaultSandboxHandle;
+      const fallbackName =
+        (typeof body.displayName === 'string' && body.displayName.trim()) ||
+        PLATFORM_SPECS[rawPlatform].defaultSandboxName;
+      const record = createSandboxAccountRecord(
+        rawPlatform,
+        fallbackHandle,
+        fallbackName,
+        nextProfileUrl
+      );
+      if (typeof body.autoSelectByDefault === 'boolean') {
+        record.autoSelectByDefault = body.autoSelectByDefault;
+      }
+      const saved = upsertStoredAccount(record);
+      res.json({ account: saved });
       return;
     }
     res.json({ account: updated });
@@ -1071,6 +1158,217 @@ async function startServer(): Promise<void> {
     }
     res.json({ ok: true });
   });
+
+  function sanitizeClipSlot(raw: unknown): VideoClipSlot | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const mediaUrl =
+      typeof obj.mediaUrl === 'string'
+        ? sanitizeMediaOrExternalUrl(obj.mediaUrl)
+        : null;
+    if (!mediaUrl) return null;
+    const fileName =
+      typeof obj.fileName === 'string' && obj.fileName.trim()
+        ? obj.fileName.trim().slice(0, 120)
+        : 'klip-video.mp4';
+    const byteSize =
+      typeof obj.byteSize === 'number' && obj.byteSize >= 0 ? obj.byteSize : 0;
+    const durationSec =
+      typeof obj.durationSec === 'number' && obj.durationSec > 0
+        ? obj.durationSec
+        : undefined;
+    return {
+      mediaUrl,
+      fileName,
+      byteSize,
+      durationSec,
+    };
+  }
+
+  app.get('/api/templates', (_req, res) => {
+    res.json(listVideoTemplates());
+  });
+
+  app.post('/api/templates', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+    const existing = rawId ? getVideoTemplateById(rawId) : null;
+    const id =
+      existing?.id ||
+      (rawId && /^[a-z0-9_-]{3,48}$/i.test(rawId)
+        ? rawId
+        : `tpl_${crypto.randomBytes(4).toString('hex')}`);
+
+    const candidate: VideoTemplateConfig = {
+      id,
+      name:
+        typeof body.name === 'string'
+          ? body.name.trim()
+          : existing?.name || 'Template @higayon',
+      brandHandle: normalizeTemplateHandle(
+        typeof body.brandHandle === 'string'
+          ? body.brandHandle
+          : existing?.brandHandle || DEFAULT_TEMPLATE_HANDLE
+      ),
+      theme:
+        typeof body.theme === 'string' && isVideoTemplateTheme(body.theme)
+          ? body.theme
+          : existing?.theme || 'obsidian',
+      aspectRatio:
+        typeof body.aspectRatio === 'string' &&
+        isVideoTemplateAspectRatio(body.aspectRatio)
+          ? body.aspectRatio
+          : existing?.aspectRatio || '9:16',
+      watermarkPosition:
+        typeof body.watermarkPosition === 'string' &&
+        isVideoWatermarkPosition(body.watermarkPosition)
+          ? body.watermarkPosition
+          : existing?.watermarkPosition || 'bottom-right',
+      introTitle:
+        typeof body.introTitle === 'string'
+          ? body.introTitle.trim().slice(0, 90)
+          : existing?.introTitle || 'HIGAYON STUDIO',
+      introSubtitle:
+        typeof body.introSubtitle === 'string'
+          ? body.introSubtitle.trim().slice(0, 120)
+          : existing?.introSubtitle || 'Karya Visual & Cerita Harian · @higayon',
+      outroTitle:
+        typeof body.outroTitle === 'string'
+          ? body.outroTitle.trim().slice(0, 90)
+          : existing?.outroTitle || 'Terima Kasih Telah Menonton',
+      outroSubtitle:
+        typeof body.outroSubtitle === 'string'
+          ? body.outroSubtitle.trim().slice(0, 120)
+          : existing?.outroSubtitle || 'Ikuti terus pembaruan kami di @higayon',
+      introClip:
+        body.introClip === null
+          ? null
+          : body.introClip !== undefined
+            ? sanitizeClipSlot(body.introClip)
+            : existing?.introClip ?? null,
+      outroClip:
+        body.outroClip === null
+          ? null
+          : body.outroClip !== undefined
+            ? sanitizeClipSlot(body.outroClip)
+            : existing?.outroClip ?? null,
+      isDefault: existing?.isDefault,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const check = validateVideoTemplate(candidate);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const activate = body.activate !== false;
+    res.json(saveVideoTemplate(candidate, activate));
+  });
+
+  app.post('/api/templates/:id/activate', (req, res) => {
+    const result = setActiveVideoTemplate(req.params.id);
+    if (!result) {
+      res.status(404).json({ error: 'Template video tidak ditemukan.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.delete('/api/templates/:id', (req, res) => {
+    const result = deleteVideoTemplateById(req.params.id);
+    if (!result) {
+      res.status(400).json({
+        error: 'Template tidak dapat dihapus (minimal harus tersisa 1 template aktif).',
+      });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/templates/generate-bumper', asyncHandler(async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const kind = body.kind === 'outro' ? 'outro' : 'intro';
+    const handle = normalizeTemplateHandle(
+      typeof body.brandHandle === 'string'
+        ? body.brandHandle
+        : DEFAULT_TEMPLATE_HANDLE
+    );
+    const theme =
+      typeof body.theme === 'string' && isVideoTemplateTheme(body.theme)
+        ? body.theme
+        : 'obsidian';
+    const aspectRatio =
+      typeof body.aspectRatio === 'string' &&
+      isVideoTemplateAspectRatio(body.aspectRatio)
+        ? body.aspectRatio
+        : '9:16';
+
+    const generated = await renderBrandedBumperVideo({
+      kind,
+      handle,
+      titleText: typeof body.titleText === 'string' ? body.titleText : '',
+      subtitleText: typeof body.subtitleText === 'string' ? body.subtitleText : '',
+      theme,
+      aspectRatio,
+    });
+
+    res.json({ clip: generated });
+  }));
+
+  app.post('/api/templates/compose-video', asyncHandler(async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const template =
+      typeof body.templateId === 'string'
+        ? getVideoTemplateById(body.templateId)
+        : null;
+
+    const introMediaUrl =
+      typeof body.introMediaUrl === 'string'
+        ? body.introMediaUrl.trim()
+        : template?.introClip?.mediaUrl || '';
+    const mainMediaUrl =
+      typeof body.mainMediaUrl === 'string' ? body.mainMediaUrl.trim() : '';
+    const outroMediaUrl =
+      typeof body.outroMediaUrl === 'string'
+        ? body.outroMediaUrl.trim()
+        : template?.outroClip?.mediaUrl || '';
+
+    const aspectRatio =
+      typeof body.aspectRatio === 'string' &&
+      isVideoTemplateAspectRatio(body.aspectRatio)
+        ? body.aspectRatio
+        : template?.aspectRatio || '9:16';
+    const watermarkHandle = normalizeTemplateHandle(
+      typeof body.watermarkHandle === 'string'
+        ? body.watermarkHandle
+        : template?.brandHandle || DEFAULT_TEMPLATE_HANDLE
+    );
+    const watermarkPosition =
+      typeof body.watermarkPosition === 'string' &&
+      isVideoWatermarkPosition(body.watermarkPosition)
+        ? body.watermarkPosition
+        : template?.watermarkPosition || 'bottom-right';
+
+    try {
+      const rendered = await composeTemplateVideo({
+        introMediaUrl,
+        mainMediaUrl,
+        outroMediaUrl,
+        aspectRatio,
+        watermarkHandle,
+        watermarkPosition,
+      });
+      res.json(rendered);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menggabungkan video pembuka, utama, dan penutup.',
+      });
+    }
+  }));
 
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });

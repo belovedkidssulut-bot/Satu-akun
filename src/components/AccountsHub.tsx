@@ -41,6 +41,8 @@ export function AccountsHub({
   const [brandName, setBrandName] = useState('');
   const [brandHandle, setBrandHandle] = useState('');
 
+  const [bulkError, setBulkError] = useState<string | null>(null);
+
   const accountMap = new Map<PlatformId, ConnectedAccount>();
   for (const acc of accounts) {
     accountMap.set(acc.platform, acc);
@@ -48,7 +50,11 @@ export function AccountsHub({
 
   const handleBulkSync = async (e: FormEvent) => {
     e.preventDefault();
-    if (!brandName.trim() && !brandHandle.trim()) return;
+    setBulkError(null);
+    if (!brandName.trim() && !brandHandle.trim()) {
+      setBulkError('Isi minimal Nama Brand atau Username agar dapat diterapkan ke 6 akun.');
+      return;
+    }
     await onConnectAllSandbox({
       brandName: brandName.trim() || undefined,
       brandHandle: brandHandle.trim() || undefined,
@@ -73,12 +79,28 @@ export function AccountsHub({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() =>
+                void onConnectAllSandbox({
+                  brandName: 'Higayon Studio',
+                  brandHandle: '@higayon',
+                  overwrite: true,
+                })
+              }
+              disabled={connectingAll}
+              className="min-h-[44px] px-3.5 py-2.5 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[#F97316]" aria-hidden="true" />
+              <span>{connectingAll ? 'Menyinkronkan...' : 'Sinkronkan @higayon (6 Akun)'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowBulkForm((v) => !v)}
               aria-expanded={showBulkForm}
               className="min-h-[44px] px-3.5 py-2.5 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Atur Username 6 Akun</span>
+              <span>Atur Username Custom</span>
             </button>
 
             {accounts.length < PLATFORM_ORDER.length && (
@@ -135,11 +157,16 @@ export function AccountsHub({
             </div>
             <button
               type="submit"
-              disabled={connectingAll || (!brandName.trim() && !brandHandle.trim())}
+              disabled={connectingAll}
               className="min-h-[38px] px-4 py-2 rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               {connectingAll ? 'Menyimpan...' : 'Terapkan & Hubungkan ke 6 Akun'}
             </button>
+            {bulkError && (
+              <p role="alert" className="sm:col-span-3 text-xs text-amber-300">
+                {bulkError}
+              </p>
+            )}
           </form>
         )}
       </div>
@@ -234,7 +261,7 @@ export function AccountsHub({
                           {account
                             ? account.connectionMode === 'oauth'
                               ? 'Terhubung · OAuth Live'
-                              : 'Terhubung · Mode Sandbox'
+                              : 'Terhubung · Siap Posting'
                             : 'Belum terhubung'}
                         </p>
                       </div>

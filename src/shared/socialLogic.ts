@@ -139,8 +139,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
       'https://www.googleapis.com/auth/youtube.upload',
       'https://www.googleapis.com/auth/youtube.readonly',
     ],
-    defaultSandboxHandle: '@SatukanStudioID',
-    defaultSandboxName: 'Satukan Studio Channel',
+    defaultSandboxHandle: '@higayon',
+    defaultSandboxName: 'Higayon Channel',
   },
   instagram: {
     id: 'instagram',
@@ -156,8 +156,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
     oauthEnvKeys: ['INSTAGRAM_CLIENT_ID', 'INSTAGRAM_CLIENT_SECRET'],
     developerPortalUrl: 'https://developers.facebook.com/apps/',
     scopes: ['instagram_business_basic', 'instagram_business_content_publish'],
-    defaultSandboxHandle: '@satukan.studio',
-    defaultSandboxName: 'Satukan Studio Official',
+    defaultSandboxHandle: '@higayon',
+    defaultSandboxName: 'Higayon Official',
   },
   tiktok: {
     id: 'tiktok',
@@ -173,8 +173,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
     oauthEnvKeys: ['TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET'],
     developerPortalUrl: 'https://developers.tiktok.com/apps/',
     scopes: ['user.info.basic', 'video.publish', 'video.upload'],
-    defaultSandboxHandle: '@satukanstudio',
-    defaultSandboxName: 'Satukan Studio',
+    defaultSandboxHandle: '@higayon',
+    defaultSandboxName: 'Higayon',
   },
   threads: {
     id: 'threads',
@@ -190,8 +190,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
     oauthEnvKeys: ['THREADS_APP_ID', 'THREADS_APP_SECRET'],
     developerPortalUrl: 'https://developers.facebook.com/apps/',
     scopes: ['threads_basic', 'threads_content_publish'],
-    defaultSandboxHandle: '@satukan.studio',
-    defaultSandboxName: 'Satukan Studio',
+    defaultSandboxHandle: '@higayon',
+    defaultSandboxName: 'Higayon',
   },
   x: {
     id: 'x',
@@ -207,8 +207,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
     oauthEnvKeys: ['X_CLIENT_ID', 'X_CLIENT_SECRET'],
     developerPortalUrl: 'https://developer.x.com/en/portal/dashboard',
     scopes: ['tweet.read', 'tweet.write', 'users.read', 'offline.access'],
-    defaultSandboxHandle: '@satukanstudio',
-    defaultSandboxName: 'Satukan Studio',
+    defaultSandboxHandle: '@higayon',
+    defaultSandboxName: 'Higayon',
   },
   facebook: {
     id: 'facebook',
@@ -224,8 +224,8 @@ export const PLATFORM_SPECS: Record<PlatformId, PlatformSpec> = {
     oauthEnvKeys: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'],
     developerPortalUrl: 'https://developers.facebook.com/apps/',
     scopes: ['pages_manage_posts', 'pages_read_engagement', 'public_profile'],
-    defaultSandboxHandle: 'SatukanStudioID',
-    defaultSandboxName: 'Satukan Studio Page',
+    defaultSandboxHandle: 'higayon',
+    defaultSandboxName: 'Higayon Page',
   },
 };
 
@@ -246,7 +246,39 @@ export function isRealOAuthCredentialValue(value: string | undefined | null): bo
 }
 
 export function normalizeHandle(platform: PlatformId, rawHandle: string): string {
-  const trimmed = rawHandle.trim().replace(/\s+/g, '');
+  let cleaned = rawHandle.trim();
+  if (!cleaned) {
+    return PLATFORM_SPECS[platform].defaultSandboxHandle;
+  }
+
+  // If user pasted a profile URL into the handle input, extract the handle segment cleanly
+  if (
+    /^https?:\/\//i.test(cleaned) ||
+    /^(www\.)?(youtube\.com|youtu\.be|instagram\.com|tiktok\.com|threads\.net|x\.com|twitter\.com|facebook\.com|fb\.com)\//i.test(
+      cleaned
+    )
+  ) {
+    try {
+      const candidate = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+      const parsed = new URL(candidate);
+      const segments = parsed.pathname
+        .split('/')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const skipPrefixes = new Set(['c', 'user', 'channel', 'channelid', 'u', 'p', 'profile.php']);
+      const picked =
+        segments.find((s) => s.startsWith('@')) ||
+        segments.find((s) => !skipPrefixes.has(s.toLowerCase())) ||
+        '';
+      if (picked) {
+        cleaned = picked;
+      }
+    } catch {
+      // fall through to standard handle normalization
+    }
+  }
+
+  const trimmed = cleaned.replace(/\s+/g, '').replace(/^\/+|\/+$/g, '');
   if (!trimmed) {
     return PLATFORM_SPECS[platform].defaultSandboxHandle;
   }
@@ -272,6 +304,26 @@ export function buildProfileUrl(platform: PlatformId, handle: string): string {
     case 'facebook':
       return `https://www.facebook.com/${clean}`;
   }
+}
+
+export function resolveAccountProfileUrl(
+  platform: PlatformId,
+  normalizedHandle: string,
+  rawProfileUrl?: string | null
+): { valid: true; url: string } | { valid: false; error: string } {
+  const trimmed = (rawProfileUrl ?? '').trim();
+  if (!trimmed || trimmed.startsWith('@')) {
+    return { valid: true, url: buildProfileUrl(platform, normalizedHandle) };
+  }
+  const normalizedUrl = normalizeExternalUrlInput(trimmed);
+  const sanitized = sanitizeExternalUrl(normalizedUrl);
+  if (!sanitized) {
+    return {
+      valid: false,
+      error: 'URL profil harus menggunakan skema http:// atau https:// publik yang valid.',
+    };
+  }
+  return { valid: true, url: sanitized };
 }
 
 export function buildLinkedPostUrl(
@@ -778,3 +830,291 @@ export function computeWorkspaceMetrics(
     scheduledPosts,
   };
 }
+
+export type VideoTemplateTheme =
+  | 'obsidian'
+  | 'terracotta'
+  | 'minimal_light'
+  | 'gold_cinema';
+
+export type VideoTemplateAspectRatio = '9:16' | '16:9' | '1:1';
+
+export type VideoWatermarkPosition =
+  | 'bottom-right'
+  | 'top-right'
+  | 'bottom-left'
+  | 'none';
+
+export interface VideoClipSlot {
+  mediaUrl: string;
+  fileName: string;
+  byteSize: number;
+  durationSec?: number;
+  driveMedia?: DriveMediaLink | null;
+}
+
+export interface VideoTemplateConfig {
+  id: string;
+  name: string;
+  brandHandle: string;
+  theme: VideoTemplateTheme;
+  aspectRatio: VideoTemplateAspectRatio;
+  watermarkPosition: VideoWatermarkPosition;
+  introTitle: string;
+  introSubtitle: string;
+  outroTitle: string;
+  outroSubtitle: string;
+  introClip: VideoClipSlot | null;
+  outroClip: VideoClipSlot | null;
+  isDefault?: boolean;
+  updatedAt: string;
+}
+
+export const DEFAULT_TEMPLATE_HANDLE = '@higayon';
+
+export const VIDEO_TEMPLATE_THEMES: Record<
+  VideoTemplateTheme,
+  {
+    id: VideoTemplateTheme;
+    label: string;
+    bgHex: string;
+    accentHex: string;
+    textHex: string;
+    subtextHex: string;
+    ffmpegBgHex: string;
+    ffmpegAccentHex: string;
+    ffmpegTextHex: string;
+  }
+> = {
+  obsidian: {
+    id: 'obsidian',
+    label: 'Editorial Gelap',
+    bgHex: '#0B0F17',
+    accentHex: '#C83E1B',
+    textHex: '#FFFFFF',
+    subtextHex: '#CBD5E1',
+    ffmpegBgHex: '0x0B0F17',
+    ffmpegAccentHex: '0xC83E1B',
+    ffmpegTextHex: 'white',
+  },
+  terracotta: {
+    id: 'terracotta',
+    label: 'Studio Terracotta',
+    bgHex: '#231410',
+    accentHex: '#F97316',
+    textHex: '#FFF7ED',
+    subtextHex: '#FED7AA',
+    ffmpegBgHex: '0x231410',
+    ffmpegAccentHex: '0xF97316',
+    ffmpegTextHex: 'white',
+  },
+  minimal_light: {
+    id: 'minimal_light',
+    label: 'Minimalis Terang',
+    bgHex: '#F8FAFC',
+    accentHex: '#C83E1B',
+    textHex: '#0F172A',
+    subtextHex: '#475569',
+    ffmpegBgHex: '0xF8FAFC',
+    ffmpegAccentHex: '0xC83E1B',
+    ffmpegTextHex: '0x0F172A',
+  },
+  gold_cinema: {
+    id: 'gold_cinema',
+    label: 'Sinematik Emas',
+    bgHex: '#111113',
+    accentHex: '#D97706',
+    textHex: '#FEF3C7',
+    subtextHex: '#D4D4D8',
+    ffmpegBgHex: '0x111113',
+    ffmpegAccentHex: '0xD97706',
+    ffmpegTextHex: '0xFEF3C7',
+  },
+};
+
+export function normalizeTemplateHandle(rawHandle: string): string {
+  const cleaned = rawHandle.trim().replace(/\s+/g, '');
+  if (!cleaned) return DEFAULT_TEMPLATE_HANDLE;
+  return cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+}
+
+export function isVideoTemplateTheme(value: string): value is VideoTemplateTheme {
+  return (
+    value === 'obsidian' ||
+    value === 'terracotta' ||
+    value === 'minimal_light' ||
+    value === 'gold_cinema'
+  );
+}
+
+export function isVideoTemplateAspectRatio(
+  value: string
+): value is VideoTemplateAspectRatio {
+  return value === '9:16' || value === '16:9' || value === '1:1';
+}
+
+export function isVideoWatermarkPosition(
+  value: string
+): value is VideoWatermarkPosition {
+  return (
+    value === 'bottom-right' ||
+    value === 'top-right' ||
+    value === 'bottom-left' ||
+    value === 'none'
+  );
+}
+
+export function getTemplateResolution(aspectRatio: VideoTemplateAspectRatio): {
+  width: number;
+  height: number;
+  label: string;
+} {
+  switch (aspectRatio) {
+    case '9:16':
+      return { width: 720, height: 1280, label: 'Vertikal 9:16 (Reels / TikTok / Shorts)' };
+    case '1:1':
+      return { width: 720, height: 720, label: 'Persegi 1:1 (Feed Instagram / Threads / FB)' };
+    case '16:9':
+    default:
+      return { width: 1280, height: 720, label: 'Lanskap 16:9 (YouTube / X)' };
+  }
+}
+
+export function createDefaultVideoTemplates(): VideoTemplateConfig[] {
+  const now = '2026-12-15T00:00:00.000Z';
+  return [
+    {
+      id: 'tpl_higayon_vertical',
+      name: 'Higayon Reels & Shorts (9:16)',
+      brandHandle: '@higayon',
+      theme: 'obsidian',
+      aspectRatio: '9:16',
+      watermarkPosition: 'bottom-right',
+      introTitle: 'HIGAYON STUDIO',
+      introSubtitle: 'Karya Visual & Cerita Harian · @higayon',
+      outroTitle: 'Terima Kasih Telah Menonton',
+      outroSubtitle: 'Ikuti terus pembaruan kami di @higayon',
+      introClip: null,
+      outroClip: null,
+      isDefault: true,
+      updatedAt: now,
+    },
+    {
+      id: 'tpl_higayon_youtube',
+      name: 'Higayon YouTube Sinematik (16:9)',
+      brandHandle: '@higayon',
+      theme: 'gold_cinema',
+      aspectRatio: '16:9',
+      watermarkPosition: 'top-right',
+      introTitle: '@higayon',
+      introSubtitle: 'Serial Edukasi & Produksi Kreatif',
+      outroTitle: 'Subscribe & Aktifkan Notifikasi',
+      outroSubtitle: 'Temukan konten lainnya bersama @higayon',
+      introClip: null,
+      outroClip: null,
+      updatedAt: now,
+    },
+    {
+      id: 'tpl_higayon_square',
+      name: 'Higayon Minimalis Feed (1:1)',
+      brandHandle: '@higayon',
+      theme: 'minimal_light',
+      aspectRatio: '1:1',
+      watermarkPosition: 'bottom-left',
+      introTitle: 'Edisi @higayon',
+      introSubtitle: 'Sorotan Mingguan Lintas Platform',
+      outroTitle: 'Simpan & Bagikan Postingan Ini',
+      outroSubtitle: 'Terhubung resmi dengan @higayon',
+      introClip: null,
+      outroClip: null,
+      updatedAt: now,
+    },
+  ];
+}
+
+export function validateVideoTemplate(
+  tpl: Partial<VideoTemplateConfig>
+): { valid: true } | { valid: false; error: string } {
+  const name = (tpl.name ?? '').trim();
+  if (!name) {
+    return { valid: false, error: 'Nama template video wajib diisi.' };
+  }
+  if (name.length > 80) {
+    return { valid: false, error: 'Nama template maksimal 80 karakter.' };
+  }
+  const handle = normalizeTemplateHandle(tpl.brandHandle ?? '');
+  if (handle.length > 40) {
+    return { valid: false, error: 'Handle watermark maksimal 40 karakter.' };
+  }
+  if (tpl.introClip?.mediaUrl && !sanitizeMediaOrExternalUrl(tpl.introClip.mediaUrl)) {
+    return { valid: false, error: 'URL video pembuka (intro) tidak valid.' };
+  }
+  if (tpl.outroClip?.mediaUrl && !sanitizeMediaOrExternalUrl(tpl.outroClip.mediaUrl)) {
+    return { valid: false, error: 'URL video penutup (outro) tidak valid.' };
+  }
+  return { valid: true };
+}
+
+export function buildTemplateTimelineSummary(
+  tpl: VideoTemplateConfig,
+  hasMainVideo: boolean
+): {
+  stages: Array<{
+    key: 'intro' | 'main' | 'outro';
+    label: string;
+    ready: boolean;
+    detail: string;
+  }>;
+  readyClipsCount: number;
+  canAssemble: boolean;
+} {
+  const hasIntro = Boolean(tpl.introClip?.mediaUrl);
+  const hasOutro = Boolean(tpl.outroClip?.mediaUrl);
+  const stages = [
+    {
+      key: 'intro' as const,
+      label: '01. Video Pembuka (Intro)',
+      ready: hasIntro,
+      detail: hasIntro
+        ? tpl.introClip!.fileName
+        : `Opsional · Belum ada klip pembuka`,
+    },
+    {
+      key: 'main' as const,
+      label: '02. Video Konten Utama',
+      ready: hasMainVideo,
+      detail: hasMainVideo
+        ? 'Video utama siap digabungkan'
+        : 'Unggah video utama di Studio Posting',
+    },
+    {
+      key: 'outro' as const,
+      label: `03. Video Penutup (${tpl.brandHandle})`,
+      ready: hasOutro,
+      detail: hasOutro
+        ? tpl.outroClip!.fileName
+        : `Opsional · Penutup akhir ${tpl.brandHandle}`,
+    },
+  ];
+  const readyClipsCount =
+    (hasIntro ? 1 : 0) + (hasMainVideo ? 1 : 0) + (hasOutro ? 1 : 0);
+  const canAssemble = hasMainVideo && (hasIntro || hasOutro || tpl.watermarkPosition !== 'none');
+
+  return {
+    stages,
+    readyClipsCount,
+    canAssemble,
+  };
+}
+
+export function shouldAutoComposeTemplateOnUpload(
+  tpl: VideoTemplateConfig | null | undefined,
+  autoApplyEnabled: boolean,
+  mediaType: 'none' | 'image' | 'video'
+): boolean {
+  if (!autoApplyEnabled || mediaType !== 'video' || !tpl) {
+    return false;
+  }
+  return Boolean(tpl.introClip?.mediaUrl || tpl.outroClip?.mediaUrl);
+}
+

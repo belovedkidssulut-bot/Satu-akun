@@ -1,8 +1,8 @@
-import { Link2, PenSquare, Share2, ShieldCheck, X } from 'lucide-react';
+import { Clapperboard, Link2, PenSquare, Share2, ShieldCheck, X } from 'lucide-react';
 import { useState } from 'react';
 import type { WorkspaceMetrics } from '../types/social';
 
-export type NavSection = 'studio' | 'accounts' | 'history' | 'oauth';
+export type NavSection = 'studio' | 'templates' | 'accounts' | 'history' | 'oauth';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -18,6 +18,7 @@ const NAV_ITEMS: Array<{
   icon: typeof PenSquare;
 }> = [
   { id: 'studio', label: 'Studio Posting', icon: PenSquare },
+  { id: 'templates', label: 'Template Video', icon: Clapperboard },
   { id: 'accounts', label: 'Akun Terhubung', icon: Share2 },
   { id: 'history', label: 'Riwayat & Tautan', icon: Link2 },
   { id: 'oauth', label: 'Sistem & OAuth', icon: ShieldCheck },

@@ -13,6 +13,8 @@ interface BroadcastTopologyProps {
   publishing: boolean;
   onTogglePlatform: (platform: PlatformId) => void;
   onConnectAllSandbox: () => Promise<void>;
+  onSelectAll?: () => void;
+  onOpenAccountsHub?: () => void;
   connectingAll: boolean;
 }
 
@@ -22,6 +24,8 @@ export function BroadcastTopology({
   publishing,
   onTogglePlatform,
   onConnectAllSandbox,
+  onSelectAll,
+  onOpenAccountsHub,
   connectingAll,
 }: BroadcastTopologyProps) {
   const accountMap = new Map<PlatformId, ConnectedAccount>();
@@ -56,18 +60,40 @@ export function BroadcastTopology({
           </p>
         </div>
 
-        {accounts.length < PLATFORM_ORDER.length && (
-          <button
-            type="button"
-            onClick={onConnectAllSandbox}
-            disabled={connectingAll}
-            className="min-h-[44px] px-4 py-2.5 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 self-start lg:self-center"
-          >
-            {connectingAll
-              ? 'Menghubungkan...'
-              : 'Hubungkan Semua 6 Akun (Sandbox)'}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start lg:self-center">
+          {accounts.length < PLATFORM_ORDER.length ? (
+            <button
+              type="button"
+              onClick={onConnectAllSandbox}
+              disabled={connectingAll}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {connectingAll
+                ? 'Menghubungkan...'
+                : 'Hubungkan Semua 6 Akun'}
+            </button>
+          ) : (
+            selectedPlatforms.length < accounts.length &&
+            onSelectAll && (
+              <button
+                type="button"
+                onClick={onSelectAll}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl sm:rounded-lg bg-[#C83E1B] text-white text-xs font-semibold hover:bg-[#B03516] transition-colors whitespace-nowrap"
+              >
+                Aktifkan Semua {accounts.length} Akun
+              </button>
+            )
+          )}
+          {onOpenAccountsHub && (
+            <button
+              type="button"
+              onClick={onOpenAccountsHub}
+              className="min-h-[44px] px-3.5 py-2.5 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-900 text-slate-100 text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              Tautan Semua Media Sosial
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="relative pt-1 sm:pt-2">

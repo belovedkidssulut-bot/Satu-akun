@@ -25,7 +25,15 @@ export async function apiRequest<T>(
     }
   }
 
-  const maxAttempts = method === 'GET' || method === 'HEAD' ? 3 : 1;
+  const isIdempotentRequest =
+    method === 'GET' ||
+    method === 'HEAD' ||
+    method === 'PUT' ||
+    method === 'DELETE' ||
+    method === 'PATCH' ||
+    url.startsWith('/api/accounts/connect');
+
+  const maxAttempts = isIdempotentRequest ? 3 : 1;
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -35,6 +43,7 @@ export async function apiRequest<T>(
         method,
         headers,
         body,
+        cache: 'no-store',
         credentials: 'same-origin',
       });
 
