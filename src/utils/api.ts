@@ -1,4 +1,8 @@
 import { formatHttpFailureMessage, parseJsonTextSafe } from '../shared/socialLogic';
+import {
+  executeLocalApiFallback,
+  shouldUseStaticHostFallback,
+} from './localWorkspace';
 
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
@@ -31,7 +35,8 @@ export async function apiRequest<T>(
     method === 'PUT' ||
     method === 'DELETE' ||
     method === 'PATCH' ||
-    url.startsWith('/api/accounts/connect');
+    url.startsWith('/api/accounts/connect') ||
+    url.startsWith('/api/accounts/link-bundle');
 
   const maxAttempts = isIdempotentRequest ? 3 : 1;
   let lastError: Error | null = null;
@@ -49,6 +54,13 @@ export async function apiRequest<T>(
 
       const text = await res.text();
       const data = parseJsonTextSafe(text);
+
+      if (shouldUseStaticHostFallback(res.status, data, url, text)) {
+        const localResult = executeLocalApiFallback<T>(url, method, body);
+        if (localResult !== null) {
+          return localResult;
+        }
+      }
 
       if (!res.ok) {
         if (attempt < maxAttempts && TRANSIENT_STATUSES.has(res.status)) {
@@ -79,6 +91,12 @@ export async function apiRequest<T>(
       }
 
       if (isNetworkError) {
+        if (url === '/api/workspace') {
+          const localResult = executeLocalApiFallback<T>(url, method, body);
+          if (localResult !== null) {
+            return localResult;
+          }
+        }
         lastError = new Error(
           'Koneksi ke server terputus sementara. Periksa internet Anda lalu coba kembali.'
         );
@@ -95,3 +113,4 @@ export async function apiRequest<T>(
 
   throw lastError ?? new Error('Terjadi gangguan saat menghubungi server.');
 }
+

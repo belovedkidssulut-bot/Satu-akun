@@ -5,10 +5,12 @@ import {
   PLATFORM_ORDER,
   PLATFORM_SPECS,
   buildProfileUrl,
+  buildUnifiedHubSlug,
   createDefaultVideoTemplates,
   type ConnectedAccount,
   type CrossPostRecord,
   type PlatformId,
+  type UnifiedSocialHub,
   type VideoTemplateConfig,
 } from '../shared/socialLogic.ts';
 
@@ -34,6 +36,7 @@ interface PersistedDatabase {
   posts: CrossPostRecord[];
   templates: VideoTemplateConfig[];
   activeTemplateId: string;
+  unifiedHub?: UnifiedSocialHub;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -87,6 +90,11 @@ function createInitialWorkspaceDatabase(): PersistedDatabase {
     posts: [],
     templates,
     activeTemplateId: templates[0].id,
+    unifiedHub: {
+      masterName: 'Higayon Studio',
+      slug: 'higayon',
+      updatedAt: now,
+    },
   };
 }
 
@@ -115,11 +123,25 @@ function readDatabase(): PersistedDatabase {
       templates.some((t) => t.id === parsed.activeTemplateId)
         ? parsed.activeTemplateId
         : templates[0].id;
+    const unifiedHub: UnifiedSocialHub =
+      parsed.unifiedHub &&
+      typeof parsed.unifiedHub === 'object' &&
+      typeof parsed.unifiedHub.slug === 'string'
+        ? parsed.unifiedHub
+        : {
+            masterName: 'Higayon Studio',
+            slug: buildUnifiedHubSlug(
+              'Higayon Studio',
+              parsed.accounts?.youtube?.handle || '@higayon'
+            ),
+            updatedAt: new Date().toISOString(),
+          };
     return {
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
       posts: Array.isArray(parsed.posts) ? parsed.posts : [],
       templates,
       activeTemplateId,
+      unifiedHub,
     };
   } catch {
     const defaultTemplates = createDefaultVideoTemplates();
@@ -128,6 +150,11 @@ function readDatabase(): PersistedDatabase {
       posts: [],
       templates: defaultTemplates,
       activeTemplateId: defaultTemplates[0].id,
+      unifiedHub: {
+        masterName: 'Higayon Studio',
+        slug: 'higayon',
+        updatedAt: new Date().toISOString(),
+      },
     };
   }
 }
@@ -170,6 +197,24 @@ export function upsertManyStoredAccounts(records: StoredAccountRecord[]): Connec
   }
   writeDatabase(db);
   return records.map(toPublicAccount);
+}
+
+export function getUnifiedHub(): UnifiedSocialHub {
+  const db = readDatabase();
+  return (
+    db.unifiedHub ?? {
+      masterName: 'Higayon Studio',
+      slug: buildUnifiedHubSlug('Higayon Studio', db.accounts.youtube?.handle || '@higayon'),
+      updatedAt: new Date().toISOString(),
+    }
+  );
+}
+
+export function setUnifiedHub(hub: UnifiedSocialHub): UnifiedSocialHub {
+  const db = readDatabase();
+  db.unifiedHub = hub;
+  writeDatabase(db);
+  return hub;
 }
 
 export function updatePublicAccountSettings(

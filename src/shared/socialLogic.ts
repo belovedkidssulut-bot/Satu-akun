@@ -1118,3 +1118,104 @@ export function shouldAutoComposeTemplateOnUpload(
   return Boolean(tpl.introClip?.mediaUrl || tpl.outroClip?.mediaUrl);
 }
 
+export interface UnifiedSocialHub {
+  masterName: string;
+  slug: string;
+  updatedAt: string;
+}
+
+export interface ParsedSocialAddressItem {
+  platform: PlatformId;
+  handle: string;
+  displayName: string;
+  profileUrl: string;
+}
+
+export function buildUnifiedHubSlug(
+  masterName: string,
+  fallbackHandle?: string
+): string {
+  const base = (fallbackHandle || masterName || 'higayon')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || 'higayon';
+}
+
+export function buildUnifiedHubUrl(appBaseUrl: string, slug: string): string {
+  const cleanBase = appBaseUrl.replace(/\/+$/, '');
+  const cleanSlug = encodeURIComponent(buildUnifiedHubSlug(slug));
+  return `${cleanBase}/?hub=${cleanSlug}`;
+}
+
+export function parseAndLinkSocialAddresses(
+  entries: Partial<Record<PlatformId, string>>,
+  opts?: { masterName?: string }
+):
+  | {
+      valid: true;
+      masterName: string;
+      slug: string;
+      items: ParsedSocialAddressItem[];
+    }
+  | {
+      valid: false;
+      firstError: string;
+      errors: Partial<Record<PlatformId, string>>;
+    } {
+  const masterName = (opts?.masterName ?? '').trim() || 'Higayon Studio';
+  const errors: Partial<Record<PlatformId, string>> = {};
+  const items: ParsedSocialAddressItem[] = [];
+
+  for (const platform of PLATFORM_ORDER) {
+    const spec = PLATFORM_SPECS[platform];
+    const rawValue = (entries[platform] ?? '').trim();
+
+    if (!rawValue) {
+      errors[platform] = `Alamat ${spec.name} wajib diisi (URL profil atau @username).`;
+      continue;
+    }
+
+    const handle = normalizeHandle(platform, rawValue);
+    const looksLikeUrl =
+      /^[a-z][a-z0-9+.-]*:/i.test(rawValue) ||
+      /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(rawValue) ||
+      rawValue.includes('/');
+
+    const resolved = resolveAccountProfileUrl(
+      platform,
+      handle,
+      looksLikeUrl ? rawValue : ''
+    );
+    if (!resolved.valid) {
+      errors[platform] = `${spec.name}: ${resolved.error}`;
+      continue;
+    }
+
+    items.push({
+      platform,
+      handle,
+      displayName: masterName || spec.defaultSandboxName,
+      profileUrl: resolved.url,
+    });
+  }
+
+  const firstError = Object.values(errors).find(Boolean);
+  if (firstError) {
+    return { valid: false, firstError, errors };
+  }
+
+  const slug = buildUnifiedHubSlug(
+    masterName,
+    items.find((i) => i.platform === 'youtube')?.handle || items[0]?.handle
+  );
+
+  return {
+    valid: true,
+    masterName,
+    slug,
+    items,
+  };
+}

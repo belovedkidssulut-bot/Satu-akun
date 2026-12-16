@@ -7,10 +7,16 @@ import {
   type ConnectedAccount,
   type CrossPostRecord,
   type PlatformId,
+  type UnifiedSocialHub,
   type VideoTemplateConfig,
 } from './shared/socialLogic';
 import type { WorkspaceStateResponse } from './types/social';
 import { apiRequest } from './utils/api';
+import {
+  normalizeWorkspaceState,
+  readLocalWorkspace,
+  writeLocalWorkspace,
+} from './utils/localWorkspace';
 import { AccountConnectModal } from './components/AccountConnectModal';
 import { AccountsHub } from './components/AccountsHub';
 import { HistoryLinksView } from './components/HistoryLinksView';
@@ -19,11 +25,10 @@ import { OAuthGuideView } from './components/OAuthGuideView';
 import { OfflineBanner } from './components/OfflineBanner';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { StudioComposer } from './components/StudioComposer';
+import { UnifiedHubModal } from './components/UnifiedHubModal';
 import { VideoTemplateStudio } from './components/VideoTemplateStudio';
 import { useGoogleDrive } from './hooks/useGoogleDrive';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-
-const OFFLINE_CACHE_KEY = 'satukanpost_public_workspace_v1';
 
 const SECTION_META: Record<
   NavSection,
@@ -73,6 +78,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modalPlatform, setModalPlatform] = useState<PlatformId | null>(null);
+  const [hubModalOpen, setHubModalOpen] = useState(false);
   const [connectingAll, setConnectingAll] = useState(false);
   const [banner, setBanner] = useState<{
     type: 'success' | 'error';
@@ -84,31 +90,15 @@ export default function App() {
 
   const fetchWorkspace = useCallback(async () => {
     try {
-      const data = await apiRequest<WorkspaceStateResponse>('/api/workspace');
+      const raw = await apiRequest<WorkspaceStateResponse>('/api/workspace');
+      const data = normalizeWorkspaceState(raw);
       setWorkspace(data);
       setLoadError(null);
-      try {
-        localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(data));
-      } catch {
-        // ignore storage quota issues
-      }
-    } catch (err) {
-      let restored = false;
-      try {
-        const cached = localStorage.getItem(OFFLINE_CACHE_KEY);
-        if (cached) {
-          setWorkspace(JSON.parse(cached) as WorkspaceStateResponse);
-          setLoadError(null);
-          restored = true;
-        }
-      } catch {
-        // ignore parse errors
-      }
-      if (!restored) {
-        setLoadError(
-          err instanceof Error ? err.message : 'Gagal memuat data workspace.'
-        );
-      }
+      writeLocalWorkspace(data);
+    } catch {
+      const localData = readLocalWorkspace();
+      setWorkspace(localData);
+      setLoadError(null);
     } finally {
       setLoading(false);
     }
@@ -118,7 +108,7 @@ export default function App() {
     void fetchWorkspace();
   }, [fetchWorkspace]);
 
-  // Handle OAuth same-tab redirect return (used on mobile phones when popups are blocked)
+  // Handle OAuth same-tab redirect return & ?hub= unified link view
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const connectedPlat = params.get('oauth_connected');
@@ -131,6 +121,9 @@ export default function App() {
         message: `Akun ${name} berhasil terhubung melalui OAuth resmi.`,
       });
       window.history.replaceState({}, '', window.location.pathname);
+    }
+    if (params.get('hub')) {
+      setHubModalOpen(true);
     }
   }, []);
 
@@ -198,20 +191,20 @@ export default function App() {
   }, [fetchWorkspace]);
 
   const applyAccountsUpdate = useCallback(
-    (updater: (prevAccounts: ConnectedAccount[]) => ConnectedAccount[]) => {
+    (
+      updater: (prevAccounts: ConnectedAccount[]) => ConnectedAccount[],
+      nextHub?: UnifiedSocialHub
+    ) => {
       setWorkspace((prev) => {
         if (!prev) return prev;
         const nextAccounts = updater(prev.accounts);
         const nextWorkspace: WorkspaceStateResponse = {
           ...prev,
           accounts: nextAccounts,
+          unifiedHub: nextHub ?? prev.unifiedHub,
           metrics: computeWorkspaceMetrics(nextAccounts, prev.posts),
         };
-        try {
-          localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
-        } catch {
-          // ignore storage quota issues
-        }
+        writeLocalWorkspace(nextWorkspace);
         return nextWorkspace;
       });
     },
@@ -297,6 +290,34 @@ export default function App() {
     void fetchWorkspace();
   };
 
+  const handleLinkSocialBundle = async (payload: {
+    masterName: string;
+    addresses: Record<PlatformId, string>;
+  }) => {
+    setConnectingAll(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{
+        accounts: ConnectedAccount[];
+        unifiedHub?: UnifiedSocialHub;
+      }>('/api/accounts/link-bundle', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (Array.isArray(res.accounts)) {
+        applyAccountsUpdate(() => res.accounts, res.unifiedHub);
+      }
+      setBanner({
+        type: 'success',
+        message:
+          'Keenam alamat (YouTube, Instagram, TikTok, Threads, X, dan Facebook) berhasil ditautkan menjadi 1.',
+      });
+      void fetchWorkspace();
+    } finally {
+      setConnectingAll(false);
+    }
+  };
+
   const handleConnectAllSandbox = async (opts?: {
     brandName?: string;
     brandHandle?: string;
@@ -305,19 +326,19 @@ export default function App() {
     setConnectingAll(true);
     setBanner(null);
     try {
-      const res = await apiRequest<{ accounts: ConnectedAccount[] }>(
-        '/api/accounts/connect-all-sandbox',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            brandName: opts?.brandName,
-            brandHandle: opts?.brandHandle,
-            overwrite: opts?.overwrite,
-          }),
-        }
-      );
+      const res = await apiRequest<{
+        accounts: ConnectedAccount[];
+        unifiedHub?: UnifiedSocialHub;
+      }>('/api/accounts/connect-all-sandbox', {
+        method: 'POST',
+        body: JSON.stringify({
+          brandName: opts?.brandName,
+          brandHandle: opts?.brandHandle,
+          overwrite: opts?.overwrite,
+        }),
+      });
       if (Array.isArray(res.accounts)) {
-        applyAccountsUpdate(() => res.accounts);
+        applyAccountsUpdate(() => res.accounts, res.unifiedHub);
       }
       setBanner({
         type: 'success',
@@ -395,11 +416,7 @@ export default function App() {
         posts: nextPosts,
         metrics: computeWorkspaceMetrics(prev.accounts, nextPosts),
       };
-      try {
-        localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
-      } catch {
-        // ignore quota errors
-      }
+      writeLocalWorkspace(nextWorkspace);
       return nextWorkspace;
     });
   }, []);
@@ -499,11 +516,7 @@ export default function App() {
           templates: payload.templates,
           activeTemplateId: payload.activeTemplateId,
         };
-        try {
-          localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(nextWorkspace));
-        } catch {
-          // ignore storage quota errors
-        }
+        writeLocalWorkspace(nextWorkspace);
         return nextWorkspace;
       });
     },
@@ -680,13 +693,17 @@ export default function App() {
 
               {activeSection === 'accounts' && workspace && (
                 <AccountsHub
+                  appUrl={workspace.appUrl}
                   accounts={accounts}
+                  unifiedHub={workspace.unifiedHub}
                   oauthStatuses={workspace.platformsConfigStatus}
                   drive={drive}
                   onOpenConnectModal={(plat) => setModalPlatform(plat)}
+                  onLinkSocialBundle={handleLinkSocialBundle}
                   onConnectAllSandbox={handleConnectAllSandbox}
                   onToggleAutoSelect={handleToggleAutoSelect}
                   onDisconnect={handleDisconnect}
+                  onOpenHubPreview={() => setHubModalOpen(true)}
                   connectingAll={connectingAll}
                 />
               )}
@@ -730,6 +747,15 @@ export default function App() {
         onClose={() => setModalPlatform(null)}
         onStartOAuth={handleStartOAuth}
         onSaveSandbox={handleSaveSandboxAccount}
+      />
+
+      <UnifiedHubModal
+        open={hubModalOpen}
+        appUrl={workspace?.appUrl || ''}
+        accounts={accounts}
+        unifiedHub={workspace?.unifiedHub}
+        onClose={() => setHubModalOpen(false)}
+        onEditLinks={() => setActiveSection('accounts')}
       />
     </div>
   );

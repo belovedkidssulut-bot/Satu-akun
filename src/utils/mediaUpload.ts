@@ -66,11 +66,26 @@ export async function uploadMediaFileChunked(
     signal: controller.signal,
   });
 
-  const initData = parseJsonTextSafe(await initRes.text()) as {
+  const initText = await initRes.text();
+  const initData = parseJsonTextSafe(initText) as {
     uploadId?: string;
     chunkSize?: number;
     error?: string;
   } | null;
+
+  if (
+    ((initRes.status === 404 || initRes.status === 405) && initData === null) ||
+    (initData === null && initText.trim().startsWith('<'))
+  ) {
+    const localMediaUrl = URL.createObjectURL(file);
+    options.onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    return {
+      mediaUrl: localMediaUrl,
+      mediaType: check.mediaType,
+      byteSize: file.size,
+      fileName: file.name,
+    };
+  }
 
   if (!initRes.ok || !initData?.uploadId) {
     throw new Error(

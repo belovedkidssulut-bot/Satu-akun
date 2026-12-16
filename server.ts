@@ -10,6 +10,7 @@ import {
   PLATFORM_ORDER,
   PLATFORM_SPECS,
   buildProfileUrl,
+  buildUnifiedHubSlug,
   composePlatformPayload,
   computeWorkspaceMetrics,
   isPlatformId,
@@ -20,6 +21,7 @@ import {
   normalizeHandle,
   normalizeHashtags,
   normalizeTemplateHandle,
+  parseAndLinkSocialAddresses,
   resolveAccountProfileUrl,
   sanitizeExternalUrl,
   sanitizeMediaOrExternalUrl,
@@ -45,6 +47,7 @@ import {
   getPostById,
   getUploadsDir,
   getStoredAccount,
+  getUnifiedHub,
   getVideoTemplateById,
   listPosts,
   listPublicAccounts,
@@ -53,6 +56,7 @@ import {
   savePost,
   saveVideoTemplate,
   setActiveVideoTemplate,
+  setUnifiedHub,
   toPublicAccount,
   updatePublicAccountSettings,
   upsertManyStoredAccounts,
@@ -486,6 +490,7 @@ async function startServer(): Promise<void> {
     const accounts = listPublicAccounts();
     const posts = listPosts();
     const { templates, activeTemplateId } = listVideoTemplates();
+    const unifiedHub = getUnifiedHub();
     res.json({
       appUrl: getAppBaseUrl(reqOrigin),
       platformsConfigStatus: getAllPlatformOAuthStatuses(reqOrigin),
@@ -493,6 +498,7 @@ async function startServer(): Promise<void> {
       posts,
       templates,
       activeTemplateId,
+      unifiedHub,
       metrics: computeWorkspaceMetrics(accounts, posts),
     });
   });
@@ -710,7 +716,64 @@ async function startServer(): Promise<void> {
       upsertManyStoredAccounts(recordsToSave);
     }
 
-    res.json({ accounts: finalAccounts.map(toPublicAccount) });
+    const unifiedHub = setUnifiedHub({
+      masterName: brandName || getUnifiedHub().masterName || 'Higayon Studio',
+      slug: buildUnifiedHubSlug(
+        brandName || 'Higayon Studio',
+        brandHandle || finalAccounts[0]?.handle
+      ),
+      updatedAt: new Date().toISOString(),
+    });
+
+    res.json({ accounts: finalAccounts.map(toPublicAccount), unifiedHub });
+  });
+
+  app.post('/api/accounts/link-bundle', (req, res) => {
+    const body = (req.body || {}) as {
+      masterName?: string;
+      addresses?: Partial<Record<PlatformId, string>>;
+    };
+    const addresses =
+      body.addresses && typeof body.addresses === 'object' ? body.addresses : {};
+    const masterName =
+      typeof body.masterName === 'string' ? body.masterName.trim() : '';
+
+    const parsed = parseAndLinkSocialAddresses(addresses, { masterName });
+    if (!parsed.valid) {
+      res.status(400).json({ error: parsed.firstError, errors: parsed.errors });
+      return;
+    }
+
+    const recordsToSave = parsed.items.map((item) => {
+      const existing = getStoredAccount(item.platform);
+      if (existing && existing.connectionMode === 'oauth') {
+        return {
+          ...existing,
+          handle: item.handle,
+          displayName: item.displayName,
+          profileUrl: item.profileUrl,
+          autoSelectByDefault: true,
+          lastSyncedAt: new Date().toISOString(),
+        };
+      }
+      const record = createSandboxAccountRecord(
+        item.platform,
+        item.handle,
+        item.displayName,
+        item.profileUrl
+      );
+      record.autoSelectByDefault = true;
+      return record;
+    });
+
+    const savedAccounts = upsertManyStoredAccounts(recordsToSave);
+    const unifiedHub = setUnifiedHub({
+      masterName: parsed.masterName,
+      slug: parsed.slug,
+      updatedAt: new Date().toISOString(),
+    });
+
+    res.json({ accounts: savedAccounts, unifiedHub });
   });
 
   app.patch('/api/accounts/:platform', (req, res) => {

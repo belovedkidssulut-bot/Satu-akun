@@ -7,6 +7,8 @@ import {
   buildAutoFitOverrides,
   buildLinkedPostUrl,
   buildTemplateTimelineSummary,
+  buildUnifiedHubSlug,
+  buildUnifiedHubUrl,
   composePlatformPayload,
   computeWorkspaceMetrics,
   createDefaultVideoTemplates,
@@ -20,6 +22,7 @@ import {
   normalizeHandle,
   normalizeHashtags,
   normalizeTemplateHandle,
+  parseAndLinkSocialAddresses,
   parseJsonTextSafe,
   resolveAccountProfileUrl,
   resolvePublicMediaUrl,
@@ -411,5 +414,56 @@ test('single upload validates across all 6 connected accounts simultaneously', (
   }
 });
 
+test('parseAndLinkSocialAddresses unites all 6 social URLs into one hub cleanly', () => {
+  const parsed = parseAndLinkSocialAddresses(
+    {
+      youtube: 'https://www.youtube.com/@higayon',
+      instagram: 'instagram.com/higayon_id',
+      tiktok: 'https://www.tiktok.com/@higayon.tt',
+      threads: '@higayon_threads',
+      x: 'https://x.com/higayon_x',
+      facebook: 'https://www.facebook.com/HigayonOfficial',
+    },
+    { masterName: 'Higayon Media' }
+  );
 
+  assert.equal(parsed.valid, true);
+  if (parsed.valid) {
+    assert.equal(parsed.items.length, 6);
+    assert.equal(parsed.masterName, 'Higayon Media');
+    assert.equal(parsed.slug, 'higayon');
+    assert.equal(parsed.items[0].handle, '@higayon');
+    assert.equal(parsed.items[0].profileUrl, 'https://www.youtube.com/@higayon');
+    assert.equal(parsed.items[1].handle, '@higayon_id');
+    assert.equal(parsed.items[1].profileUrl, 'https://instagram.com/higayon_id');
+    assert.equal(parsed.items[3].handle, '@higayon_threads');
+    assert.equal(parsed.items[3].profileUrl, 'https://www.threads.net/@higayon_threads');
+    assert.equal(parsed.items[5].handle, 'HigayonOfficial');
+    assert.equal(
+      buildUnifiedHubUrl('https://satukanpost.id/', parsed.slug),
+      'https://satukanpost.id/?hub=higayon'
+    );
+  }
 
+  assert.equal(buildUnifiedHubSlug('Toko Kreatif 2026'), 'toko-kreatif-2026');
+
+  const missingField = parseAndLinkSocialAddresses({
+    youtube: 'https://youtube.com/@a',
+    instagram: '',
+    tiktok: 'https://tiktok.com/@a',
+    threads: 'https://threads.net/@a',
+    x: 'https://x.com/a',
+    facebook: 'https://facebook.com/a',
+  });
+  assert.equal(missingField.valid, false);
+
+  const unsafeUrl = parseAndLinkSocialAddresses({
+    youtube: 'javascript:alert(1)',
+    instagram: '@a',
+    tiktok: '@a',
+    threads: '@a',
+    x: '@a',
+    facebook: 'a',
+  });
+  assert.equal(unsafeUrl.valid, false);
+});

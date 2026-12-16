@@ -2,6 +2,7 @@ import type {
   ConnectedAccount,
   CrossPostRecord,
   PlatformId,
+  UnifiedSocialHub,
   VideoTemplateConfig,
 } from '../shared/socialLogic';
 
@@ -29,5 +30,7 @@ export interface WorkspaceStateResponse {
   posts: CrossPostRecord[];
   templates: VideoTemplateConfig[];
   activeTemplateId: string;
+  unifiedHub?: UnifiedSocialHub;
   metrics: WorkspaceMetrics;
 }
+
